@@ -1,0 +1,20 @@
+[package]
+name = "bun-bridge"
+description = "Zero-copy duplex RPC bridge between a Rust host process and a Bun child process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

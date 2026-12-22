@@ -1,0 +1,34 @@
+name: publish
+
+# 打 tag（v0.1.0）→ 两个 crate 依次发到 crates.io
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 版本一致性
+        run: |
+          tag="${GITHUB_REF#refs/tags/v}"
+          ws=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          test "$tag" = "$ws" || { echo "tag $tag != workspace $ws"; exit 1; }
+      - name: cargo test
+        run: cargo test --workspace
+      - name: package 预检
+        run: |
+          cargo package -p bun-bridge --no-verify --list
+          cargo package -p bun-bridge-build --no-verify --list
+      - name: publish bun-bridge
+        run: cargo publish -p bun-bridge --token "$CARGO_REGISTRY_TOKEN"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: 等索引
+        run: sleep 30
+      - name: publish bun-bridge-build
+        run: cargo publish -p bun-bridge-build --token "$CARGO_REGISTRY_TOKEN"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

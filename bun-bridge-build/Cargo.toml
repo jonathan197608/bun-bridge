@@ -1,0 +1,13 @@
+[package]
+name = "bun-bridge-build"
+description = "Build-time codegen for bun-bridge: scan exported TS functions, emit the child entry, compile it with bun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../README.md"
+
+[dependencies]
