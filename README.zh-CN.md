@@ -107,8 +107,8 @@ export function add(a: number, b: number): number { return helper(a + b) }
 | `import type { T } from "./util"` | 纯类型，运行时抹掉 | 不隐藏 |
 | `import { read } from "node:fs"` / 路径别名 | 不在扫描集合内 | 不隐藏 |
 
-- `Build::keep_internal(true)` 可以把它们全部重新暴露。
-- 构建会打一条 `cargo:warning` 列出每个被隐藏的方法，`Artifact::hidden` 也是同一份列表，不会静默消失。
+- `Build::expose_internal(true)` 可以把它们全部重新暴露。
+- 构建期不打印任何提示：藏起来就是既定行为，不是异常。需要核对的 build script 可以读 `Artifact::hidden` 拿到被剔除的名单。
 - 另一种做法是改名：真要给 Rust 调用，就别让同目录其他文件 import 它，或者把它挪出入口目录。
 
 ## 类型映射（子端扫描规则）

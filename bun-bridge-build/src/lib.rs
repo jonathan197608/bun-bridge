@@ -122,7 +122,7 @@ pub struct Build {
     minify: bool,
     aot: bool,
     flat_names: bool,
-    keep_internal: bool,
+    expose_internal: bool,
 }
 
 impl Build {
@@ -143,7 +143,7 @@ impl Build {
             minify: true,
             aot: true,
             flat_names: false,
-            keep_internal: false,
+            expose_internal: false,
         }
     }
 
@@ -192,8 +192,8 @@ impl Build {
     ///
     /// The default treats "exported here, imported there" as an implementation detail: only exports
     /// nothing else in the scan set imports become bridge methods. Turn this on to bridge everything.
-    pub fn keep_internal(mut self, on: bool) -> Self {
-        self.keep_internal = on;
+    pub fn expose_internal(mut self, on: bool) -> Self {
+        self.expose_internal = on;
         self
     }
 
@@ -274,7 +274,7 @@ impl Build {
             .iter()
             .map(|(e, _)| canon(e))
             .collect();
-        let internals = if self.keep_internal {
+        let internals = if self.expose_internal {
             std::collections::HashSet::new()
         } else {
             imports::referenced(&canon)?
@@ -333,15 +333,9 @@ impl Build {
             }
         }
 
-        if !hidden.is_empty() {
-            hidden.sort();
-            // cargo:warning so the message survives a successful build (build-script stderr is swallowed)
-            println!(
-                "cargo:warning=bun-bridge: {} internal export(s) not exposed (imported by another file; Build::keep_internal(true) to include them): {}",
-                hidden.len(),
-                hidden.join(", ")
-            );
-        }
+        // Internal exports are dropped silently: that is the documented contract, not a problem to
+        // report. Build scripts that care can read `Artifact::hidden`.
+        hidden.sort();
 
         // 3. Emit the entry
         let entries_abs: Vec<PathBuf> = files

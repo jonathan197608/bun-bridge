@@ -150,7 +150,7 @@ fn imported_exports_are_internal() {
 
     // Opting out bridges everything again
     let all = bun_bridge_build::Build::new(root.join("src"))
-        .keep_internal(true)
+        .expose_internal(true)
         .out_dir(root.join("out2"))
         .generate_only()
         .expect("build");

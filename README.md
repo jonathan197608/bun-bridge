@@ -104,8 +104,8 @@ export function add(a: number, b: number): number { return helper(a + b) }
 | `import type { T } from "./util"` | types only, erased | nothing hidden |
 | `import { read } from "node:fs"` / path aliases | outside the scan set | nothing hidden |
 
-- `Build::keep_internal(true)` bridges everything again.
-- The build emits a `cargo:warning` listing every hidden method, and `Artifact::hidden` carries the same list, so nothing disappears silently.
+- `Build::expose_internal(true)` bridges everything again.
+- Nothing is logged: staying hidden is the documented behaviour. `Artifact::hidden` lists what was dropped, for build scripts that want to assert on it.
 - Renaming is the only other way out: if a helper must be callable from Rust, name it so no sibling imports it, or move it out of the entry directory.
 
 ## Type mapping (child-side scanning)
