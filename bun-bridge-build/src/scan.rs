@@ -1,4 +1,4 @@
-//! Minimal TS export scanner.
+//! Minimal export scanner for both `.ts` and `.js`.
 //!
 //! It does one thing: pull name + param types + return type out of `export function` / `export const`.
 //! No full parsing: the protocol accepts five scalar kinds and rejects anything else instead of guessing.
@@ -9,6 +9,13 @@
 //! export async function upper(s: string): Promise<string> { ... }
 //! export const mul = (a: number, b: number): number => a * b;
 //! export const slow = async (ms: number): Promise<void> => { ... }
+//! ```
+//!
+//! Plain JavaScript cannot carry inline annotations (bun rejects them with TS8010), so a `.js` export
+//! takes its signature from the JSDoc block right above it. Inline annotations always win.
+//! ```js
+//! /** @param {number} a  @param {number} b  @returns {number} */
+//! export function add(a, b) { return a + b }
 //! ```
 
 use std::fmt;
@@ -85,10 +92,16 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
             if bytes.get(j) != Some(&b'(') {
                 return Err(err(file, line_of(src, j), "expected `(` after function name"));
             }
-            let (params, after_params) = parse_params(&clean, j).map_err(|m| {
+            let doc = jsdoc_before(src, pos);
+            let (params, after_params) = parse_params(&clean, j, &doc).map_err(|m| {
                 err(file, line_of(src, j), m)
             })?;
             let (ret_txt, after_ret) = parse_ret_after_parens(&clean, after_params);
+            let ret_txt = if ret_txt.is_empty() {
+                doc.ret.clone().unwrap_or_default()
+            } else {
+                ret_txt
+            };
             let ret = map_ret(&ret_txt, file, line_of(src, after_ret))
                 .map_err(|m| err(file, line_of(src, j), m))?;
             out.push(FnSig {
@@ -126,7 +139,8 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
             if bytes.get(j) != Some(&b'(') {
                 continue; // object or literal
             }
-            let (params, after_params) = parse_params(&clean, j).map_err(|m| {
+            let doc = jsdoc_before(src, pos);
+            let (params, after_params) = parse_params(&clean, j, &doc).map_err(|m| {
                 err(file, line_of(src, j), m)
             })?;
             let (ret_txt, after_ret) = parse_ret_after_parens(&clean, after_params);
@@ -135,6 +149,11 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
             {
                 continue;
             }
+            let ret_txt = if ret_txt.is_empty() {
+                doc.ret.clone().unwrap_or_default()
+            } else {
+                ret_txt
+            };
             let ret = map_ret(&ret_txt, file, line_of(src, after_ret))
                 .map_err(|m| err(file, line_of(src, j), m))?;
             out.push(FnSig {
@@ -216,8 +235,115 @@ fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
     Some((s[i..j].to_string(), j))
 }
 
+/// Signature harvested from a JSDoc block (the only source of types for plain `.js`)
+#[derive(Debug, Default, Clone)]
+pub struct JsDoc {
+    params: Vec<(String, String)>,
+    ret: Option<String>,
+}
+
+impl JsDoc {
+    fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| t.as_str())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.ret.is_none()
+    }
+}
+
+/// Parse the JSDoc block that immediately precedes `pos` (only whitespace in between).
+fn jsdoc_before(src: &str, pos: usize) -> JsDoc {
+    let b = src.as_bytes();
+    let mut i = pos;
+    while i > 0 && (b[i - 1] as char).is_whitespace() {
+        i -= 1;
+    }
+    if i < 2 || b[i - 1] != b'/' || b[i - 2] != b'*' {
+        return JsDoc::default();
+    }
+    let Some(start) = src[..i].rfind("/**") else {
+        return JsDoc::default();
+    };
+    let body = &src[start + 3..i - 2];
+    // A `*/` inside means the nearest block is a different comment, so there is no doc for this export
+    if body.contains("*/") {
+        return JsDoc::default();
+    }
+    parse_jsdoc(body)
+}
+
+fn parse_jsdoc(body: &str) -> JsDoc {
+    // Flatten the block: drop the leading `*` of every line, then split on tag starts so that
+    // several tags on one line (`/** @param {string} s @returns {string} */`) are all seen
+    let mut flat = String::with_capacity(body.len());
+    for raw in body.lines() {
+        flat.push_str(raw.trim().trim_start_matches('*'));
+        flat.push('\n');
+    }
+    let b = flat.as_bytes();
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, c) in flat.char_indices() {
+        if c == '@' && (i == 0 || !is_ident_byte(b[i - 1])) {
+            starts.push(i);
+        }
+    }
+
+    let mut doc = JsDoc::default();
+    for (k, &s) in starts.iter().enumerate() {
+        let e = starts.get(k + 1).copied().unwrap_or(flat.len());
+        let tag = flat[s..e].trim_end();
+        if let Some(rest) = tag.strip_prefix("@param") {
+            // @param {Type} name / [name] / [name=default]
+            let Some((ty, after)) = brace(rest.trim()) else {
+                continue;
+            };
+            let name = after.split_whitespace().next().unwrap_or("");
+            let name = name.trim_start_matches('[').trim_end_matches(']');
+            let name = name.split('=').next().unwrap_or("").trim();
+            if !name.is_empty() {
+                doc.params
+                    .push((name.to_string(), ty.trim_start_matches('?').to_string()));
+            }
+        } else if doc.ret.is_none()
+            && (tag.starts_with("@returns") || tag.starts_with("@return"))
+        {
+            let rest = tag
+                .strip_prefix("@returns")
+                .or_else(|| tag.strip_prefix("@return"))
+                .unwrap_or("");
+            if let Some((ty, _)) = brace(rest.trim()) {
+                doc.ret = Some(ty.trim_start_matches('?').to_string());
+            }
+        }
+    }
+    doc
+}
+
+/// Read a balanced `{...}` at the start of `s`
+fn brace(s: &str) -> Option<(&str, &str)> {
+    let s = s.strip_prefix('{')?;
+    let mut depth = 1usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[..i], &s[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Match from `(`, returning (param signature, index right after the closing paren)
-fn parse_params(s: &str, open: usize) -> Result<(String, usize), String> {
+fn parse_params(s: &str, open: usize, doc: &JsDoc) -> Result<(String, usize), String> {
     let b = s.as_bytes();
     let mut depth = 0i32;
     let mut i = open;
@@ -253,10 +379,19 @@ fn parse_params(s: &str, open: usize) -> Result<(String, usize), String> {
             None => (seg, None),
         };
         let name = head.split('=').next().unwrap_or("").trim().trim_end_matches('?').trim();
-        let Some(ty) = ty else {
-            return Err(format!("parameter `{name}` has no type annotation"));
+        // Inline annotation first; plain JS falls back to the JSDoc block above the export
+        let ty = match ty {
+            Some(t) => t.split('=').next().unwrap_or(t).trim().to_string(),
+            None => match doc.param(name) {
+                Some(t) => t.split('=').next().unwrap_or(t).trim().to_string(),
+                None => {
+                    return Err(format!(
+                        "parameter `{name}` has no type annotation (plain JS needs `@param {{Type}} {name}` in the JSDoc above the export)"
+                    ))
+                }
+            },
         };
-        let ty = ty.split('=').next().unwrap_or(ty).trim();
+        let ty = ty.trim_start_matches('?');
         let c = map_param_type(ty)
             .ok_or_else(|| format!("parameter `{name}: {ty}` is not one of s/y/n/b/z"))?;
         sig.push(c);
@@ -356,9 +491,10 @@ fn map_ret(t: &str, _file: &str, _line: usize) -> Result<(String, bool, bool), S
     Ok((code, bytes, was_promise))
 }
 
-/// Trim whitespace, drop `readonly`, strip null/undefined out of `A | B`
+/// Trim whitespace, drop `readonly`, strip null/undefined out of `A | B`, drop a leading `?` (Closure nullable)
 fn simplify(t: &str) -> String {
     let no_ws: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let no_ws = no_ws.trim_start_matches('?').to_string();
     if no_ws.contains('|') {
         let parts: Vec<&str> = no_ws
             .split('|')
@@ -461,5 +597,95 @@ export const CONFIG = { a: 1 };
     fn rejects_untyped_param() {
         let e = scan_source("export function f(a) { return a }", "t.ts").unwrap_err();
         assert!(e.msg.contains("no type annotation"), "{e}");
+        assert!(e.msg.contains("JSDoc"), "{e}");
+    }
+
+    #[test]
+    fn jsdoc_signature_for_plain_js() {
+        let src = r#"
+/** Add two numbers.
+ * @param {number} a
+ * @param {number} b
+ * @returns {number}
+ */
+export function add(a, b) { return a + b }
+
+/**
+ * @param {string} s
+ * @returns {Promise<string>}
+ */
+export async function upper(s) { return s.toUpperCase() }
+
+/**
+ * @param {Uint8Array} blob
+ * @returns {Uint8Array}
+ */
+export const bytes = (blob) => blob;
+
+/**
+ * @param {string} s
+ * @param {number} [n=1]
+ * @param {boolean} flag
+ * @returns {string|undefined}
+ */
+export const mix = (s, n = 1, flag) => s.repeat(n) + flag;
+
+/** @returns {void} */
+export function ping() {}
+"#;
+        let got = scan_source(src, "api.js").unwrap();
+        let names: Vec<_> = got
+            .iter()
+            .map(|f| (f.name.clone(), f.params.clone(), f.ret.clone(), f.is_async))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("add".into(), "nn".into(), "j".into(), false),
+                ("upper".into(), "s".into(), "s".into(), true),
+                ("bytes".into(), "y".into(), "b".into(), false),
+                ("mix".into(), "snb".into(), "s".into(), false),
+                ("ping".into(), "".into(), "v".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_annotation_wins_over_jsdoc() {
+        let src = r#"
+/** @param {string} a @returns {string} */
+export function f(a: number): number { return a }
+"#;
+        let got = scan_source(src, "t.ts").unwrap();
+        assert_eq!(got[0].params, "n");
+        assert_eq!(got[0].ret, "j");
+    }
+
+    #[test]
+    fn jsdoc_from_a_far_block_is_ignored() {
+        // Two exports, one doc: the second must not inherit the first one's types
+        let src = r#"
+/** @param {number} a @returns {number} */
+export function one(a) { return a }
+export function two(b) { return b }
+"#;
+        let e = scan_source(src, "api.js").unwrap_err();
+        assert!(e.msg.contains("`b`"), "{e}");
+    }
+
+    #[test]
+    fn jsdoc_nullable_and_closure_syntax() {
+        let src = r#"
+/**
+ * @param {?string} s
+ * @param {ArrayBufferLike} buf
+ * @returns {Promise<Uint8Array>}
+ */
+export const f = async (s, buf) => buf;
+"#;
+        let got = scan_source(src, "api.js").unwrap();
+        assert_eq!(got[0].params, "sy");
+        assert_eq!(got[0].ret, "b");
+        assert!(got[0].is_async);
     }
 }

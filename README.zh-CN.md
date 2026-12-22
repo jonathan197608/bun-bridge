@@ -10,8 +10,8 @@ Rust 主进程 ⇄ Bun 子进程（`bun compile --aot` 原生二进制）的**�
 - 铁律：**一个方法名只能有一侧实现**（父端 / 子端不允许同名），同名启动即 `duplicate method` 断链。
 
 ```rust
-// build.rs —— 扫描 TS 导出函数（支持 glob），生成子端入口并编译成原生二进制
-bun_bridge_build::Build::new(["src/**/*.ts"]).run_and_emit()?;
+// build.rs —— 递归扫描目录下的所有 TS / JS 导出函数，生成子端入口并编译成原生二进制
+bun_bridge_build::Build::new("src").run_and_emit()?;
 
 // main.rs —— 起步：子端路径由 build.rs 注入（bun_bridge::child!()）
 let bridge = bun_bridge::Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
@@ -28,12 +28,18 @@ export function add(a: number, b: number): number { return a + b; }
 export async function upper(s: string): Promise<string> { return s.toUpperCase(); }
 ```
 
+```js
+// src/plain/text.js —— 纯 JS 同样可用，签名取自 JSDoc
+/** @param {string} s  @returns {string} */
+export function shout(s) { return s.toUpperCase() + "!"; }
+```
+
 ## 两个 crate
 
 | crate | 何时用 | 干什么 |
 |---|---|---|
 | `bun-bridge` | 运行时依赖 | `Bridge`：spawn 子端、建 arena、双向 `call` / `register` |
-| `bun-bridge-build` | `[build-dependencies]` | 扫描 TS、生成入口、`bun compile`（AOT 自适应） |
+| `bun-bridge-build` | `[build-dependencies]` | 扫描 TS/JS、生成入口、`bun compile`（AOT 自适应） |
 
 ## 返回值形态：`Out`
 
@@ -48,55 +54,68 @@ export async function upper(s: string): Promise<string> { return s.toUpperCase()
 
 子端返回 `Uint8Array` / `Buffer` 时走`RT_B`，**不经过 JSON**，100 MB 级也不膨胀。
 
-## 入口写法：glob
+## 入口写法：一个目录
 
 ```rust
-Build::new(["src/**/*.ts"])                 // 通配：跨任意层目录（含 0 层）
-Build::new(["src/*.ts", "lib/extra.ts"])    // 混写：glob 与字面路径任意组合
+Build::new("src")            // 相对 CARGO_MANIFEST_DIR
+Build::new("src/bridge")     // 子目录一样有效
 ```
 
-| 语法 | 含义 |
-|---|---|
-| `*` | 段内任意字符（不跨 `/`） |
-| `?` | 段内单个字符 |
-| `**` | 跨任意层目录，含 0 层（`src/**/*.ts` 能匹配 `src/a.ts`） |
-
+- **递归**遍历目录，里面所有 `.ts` 和 `.js` 都会被扫描。
+- `.d.ts`（只有声明、没有运行体）、`node_modules`、点开头目录自动跳过。
 - 相对路径以 `CARGO_MANIFEST_DIR` 为基准，`build.rs` 不用关心 cwd。
-- 展开结果**按路径排序、去重**，生成顺序稳定。
-- 一条 glob **一条都没匹配到 → 构建期报错**（`没有匹配到任何文件`），不会静默生成空子端。
-- 不支持 `[...]` 字符类与 `{a,b}` 展开，需要时多写几条。
-- 跨文件**方法名必须全局唯一**，撞名报 `duplicate method`。
-- `cargo:rerun-if-changed` 同时监听 glob 的静态前缀目录（新增文件能触发）与每个命中的文件（内容修改能触发）。
+- 文件**按路径排序**，生成顺序与方法编号稳定。
+- 目录不存在 → `is not a directory`；目录里没有 `.ts`/`.js` → `no .ts or .js file found`。两种情况都 fail-close，不会静默生成空子端。
+- `cargo:rerun-if-changed` 监听目录本身（增删文件能触发）与每个扫到的文件（内容修改能触发）。
 
 ## 方法命名（带路径，跨目录天然不撞名）
 
-线上方法名 = **`<相对路径点分>.<函数名>`**，路径基准按入口写法决定：
+线上方法名 = **`<相对入口目录的点分路径>.<函数名>`**：
 
-| 入口写法 | 文件 | 函数 | 线上名 |
+| 入口目录 | 文件 | 函数 | 线上名 |
 |---|---|---|---|
-| `src/**/*.ts` | `src/api.ts` | `add` | `api.add` |
-| `src/**/*.ts` | `src/user/db/api.ts` | `get` | `user.db.api.get` |
-| `src/api.ts`（字面） | `src/api.ts` | `add` | `src.api.add` |
-| `../other/api.ts`（项目外） | — | `add` | `api.add` |
+| `src` | `src/api.ts` | `add` | `api.add` |
+| `src` | `src/user/db/api.ts` | `get` | `user.db.api.get` |
+| `src` | `src/plain/text.js` | `shout` | `plain.text.shout` |
+| `../shared/src` | `../shared/src/api.ts` | `add` | `api.add` |
 
-- glob 的基准是它的**静态前缀**（`src/**/*.ts` → `src`）；字面路径的基准是**项目根**（没声明起点，全路径最安全）；解析不到就退化成文件名。
-- 文件名里的 `-` 会转成 `_`；扩展名去掉。
+- 基准是**入口目录**本身；扩展名去掉，路径分隔符变 `.`，`-` 变 `_`。
 - 所以不同目录下同名 `get` 不会撞；只有**同一文件里两次同名导出**才会报 `duplicate method`（报错带两侧文件名与行号）。
-- 想回到裸函数名（单文件场景）：`Build::new([...]).flat_names()`，此时跨文件同名会立刻 `duplicate method`。
+- 想回到裸函数名：`Build::new("src").flat_names()`，此时跨文件同名会立刻 `duplicate method`。
 
 **中文/UTF-8 名：支持。** `src/示例目录/演示模块.ts` 里的 `求和` → `示例目录.演示模块.求和`。方法名全程是 UTF-8 字节串，不做标识符化；长度上限 4096 字节（`HI` 帧长度字段 `u16`，中文 3 字节/字），超了构建期报错。
 
 ## 类型映射（子端扫描规则）
 
-| TS 参数类型 | 线上 | JS 收到 |
-|---|---|---|
-| `string` / `String` | `s` | `string` |
-| `Uint8Array` / `Buffer` / `ArrayBuffer` / `ArrayBufferLike` / `ArrayBufferView` | `y` | 映射上的零拷贝 `Uint8Array` |
-| `number` | `n` | `number` |
-| `boolean` | `b` | `boolean` |
-| `null` / `undefined` | `z` | `null` |
+类型来源：`.ts` 取内联注解，`.js` 取紧邻导出上方的 JSDoc。
 
-返回位额外支持 `void`（`v`）。**其它类型（对象、数组、联合、泛型）一律编译期报错**——先 `JSON.stringify` 成字符串再传。
+| TS / JSDoc 类型 | 线上 | JS 收到 |
+|---|---|---|
+| `string` / `String` / `{string}` | `s` | `string` |
+| `Uint8Array` / `Buffer` / `ArrayBuffer` / `ArrayBufferLike` / `ArrayBufferView`（也含 `{}` 形式） | `y` | 映射上的零拷贝 `Uint8Array` |
+| `number` / `Number` / `{number}` | `n` | `number` |
+| `boolean` / `Boolean` / `{boolean}` | `b` | `boolean` |
+| `null` / `undefined` / `{null}` / `{undefined}` | `z` | `null` |
+
+返回位额外支持 `void`（`v`）。`Promise<T>`（或 `{Promise<T>}`）会被解包，并让 wrapper 走 async。只多出 `null` / `undefined` 的联合（`string | undefined`、`?string`）会先简化。**其它类型（对象、数组、真正的联合、泛型）一律构建期报错**——先 `JSON.stringify` 成字符串再传。
+
+## 纯 JS：靠 JSDoc 给类型
+
+`.js` 里不能写内联注解（bun 直接报 `TS8010: Type annotations can only be used in TypeScript files`），所以扫描器回退到紧贴导出上方的 JSDoc 块：
+
+```js
+/**
+ * @param {string} s
+ * @param {Uint8Array} blob
+ * @returns {Promise<string>}
+ */
+export async function handle(s, blob) { ... }
+```
+
+- 内联注解优先于 JSDoc，`.ts` / `.js` 混排时行为可预期。
+- 支持 `@param {Type} name`、`@param {Type} [name]`、`@param {Type} [name=default]`、`@returns {Type}` / `@return {Type}`；一行写多个 tag 也行。
+- 一个 JSDoc 块只作用于紧邻其下的那个导出；既无注解又无 JSDoc 的导出 → 构建期报错，指出文件、行号和参数名。
+- 认识 `@param {?string}`（Closure 可空）与 `@returns {void}`；`{object}` / `{Array}` 不支持。
 
 ## 性能（实测，单机 `/dev/shm`）
 
@@ -169,7 +188,7 @@ mount -o remount,size=4G /dev/shm                     # 生产环境
 库本身**不认识任何业务**：不含语料路径、不含语料内容、不含内网地址。使用时把业务 TS 放在你自己的仓库里，通过
 
 ```rust
-Build::new(["src/api.ts"])   // 相对你项目的路径
+Build::new("src")            // 相对你项目的路径
 ```
 
 传进去即可。发布前的自查：

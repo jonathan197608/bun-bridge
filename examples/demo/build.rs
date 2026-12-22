@@ -1,6 +1,6 @@
 fn main() {
-    // glob: every .ts at any depth under src is scanned. Relative paths resolve against CARGO_MANIFEST_DIR.
-    let art = bun_bridge_build::Build::new(["src/**/*.ts"])
+    // Every .ts and .js under src (any depth) is scanned. Relative paths resolve against CARGO_MANIFEST_DIR.
+    let art = bun_bridge_build::Build::new("src")
         .run_and_emit()
         .expect("bun-bridge build failed");
     eprintln!(

@@ -53,9 +53,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let e_len = e.as_str().map(|x| x.chars().count()).unwrap_or(0);
     println!("cjk.延迟回显 = {e_len} chars");
 
-    // A method from the second file (extra.ts), pulled in by the glob
+    // A method from the second file (extra.ts), pulled in by the directory scan
     let rv = bridge.call("extra.reverse", json!(["bun-bridge"])).await?;
     println!("reverse = {}", rv.as_str().unwrap_or_default());
+
+    // Plain JavaScript (plain/text.js): the signature comes from the JSDoc above each export
+    let plain = bridge.call("plain.text.shout", json!(["plain js"])).await?;
+    println!("js.shout = {}", plain.as_str().unwrap_or_default());
+    let plain2 = bridge.call("plain.text.sum", json!([19, 23])).await?;
+    println!("js.sum(19,23) = {plain2}");
 
     // 4. 1 MiB string round trip
     let big = "x".repeat(1 << 20);

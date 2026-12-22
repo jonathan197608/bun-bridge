@@ -1,10 +1,11 @@
-//! Build-time half of bun-bridge: scan exported TS functions -> emit the child entry -> `bun compile` (AOT when possible).
+//! Build-time half of bun-bridge: scan exported TS/JS functions -> emit the child entry -> `bun compile` (AOT when possible).
 //!
 //! Typical use, inside the consumer's `build.rs`:
 //!
 //! ```no_run
 //! fn main() {
-//!     bun_bridge_build::Build::new(["src/bridge_api.ts"])
+//!     // Every .ts and .js file under src/, at any depth
+//!     bun_bridge_build::Build::new("src")
 //!         .run_and_emit()
 //!         .expect("bun-bridge build failed");
 //! }
@@ -15,7 +16,6 @@
 
 pub mod bun;
 pub mod codegen;
-pub mod glob;
 pub mod scan;
 
 use std::fmt;
@@ -25,9 +25,10 @@ pub use scan::FnSig;
 
 #[derive(Debug)]
 pub enum Error {
+    /// The directory holds no `.ts` / `.js` file at all
     NoEntries,
-    /// A pattern matched nothing: fail closed instead of silently generating an empty child
-    NoMatch(String),
+    /// The entry is not an existing directory: fail closed instead of silently generating an empty child
+    NotDir(String),
     Io(std::io::Error),
     Scan(scan::ScanError),
     /// A method name belongs to exactly one side; two exports of the same name in one file also count
@@ -40,10 +41,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NoEntries => write!(f, "no TS entry files given"),
-            Error::NoMatch(p) => write!(
+            Error::NoEntries => write!(f, "no .ts or .js file found under the entry directory"),
+            Error::NotDir(p) => write!(
                 f,
-                "pattern `{p}` matched no files (relative paths resolve against CARGO_MANIFEST_DIR)"
+                "`{p}` is not a directory (pass the folder that holds your .ts/.js files; relative paths resolve against CARGO_MANIFEST_DIR)"
             ),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Scan(e) => write!(f, "scan: {e}"),
@@ -82,7 +83,7 @@ pub struct Artifact {
     pub child: PathBuf,
     /// Generated entry TS file
     pub entry_ts: PathBuf,
-    /// Entry files after glob expansion (absolute, sorted and deduplicated)
+    /// Scanned source files (absolute, sorted)
     pub entries: Vec<PathBuf>,
     /// Scanned methods (name + signature); order matches codegen
     pub methods: Vec<FnSig>,
@@ -111,7 +112,7 @@ impl Artifact {
 
 #[derive(Debug, Clone)]
 pub struct Build {
-    entries: Vec<PathBuf>,
+    dir: PathBuf,
     target: Option<String>,
     bun_bin: String,
     out: Option<PathBuf>,
@@ -121,20 +122,17 @@ pub struct Build {
 }
 
 impl Build {
-    /// One or more TS files, glob supported: `src/**/*.ts`, `src/*.ts`, `src/api?.ts`.
+    /// One directory, scanned recursively for every `.ts` and `.js` file.
     ///
     /// - Relative paths resolve against `CARGO_MANIFEST_DIR` (build.rs need not care about cwd)
-    /// - `**` spans any number of directories (including zero); `*` and `?` stay within one segment
-    /// - Character classes `[...]` and brace expansion `{a,b}` are unsupported; write more patterns instead
-    /// - Results are sorted and deduplicated; a pattern matching nothing yields `Error::NoMatch`
-    /// - Method names must be globally unique across files; a clash yields `Error::Duplicate`
-    pub fn new<I, P>(entries: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
-    {
+    /// - `.d.ts` (types only, nothing to run), `node_modules` and dot-directories are skipped
+    /// - A missing directory, or one holding no matching file, fails closed with `Error::NotDir` / `Error::NoEntries`
+    /// - Files are sorted, so the generated entry and the method order are deterministic
+    /// - Method names are `<path under the directory with dots>.<fn>`, unique across files
+    /// - Plain `.js` takes its signature from the JSDoc block above each export
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
-            entries: entries.into_iter().map(Into::into).collect(),
+            dir: dir.into(),
             target: None,
             bun_bin: std::env::var("BUN_BRIDGE_BUN").unwrap_or_else(|_| "bun".to_string()),
             out: None,
@@ -142,11 +140,6 @@ impl Build {
             aot: true,
             flat_names: false,
         }
-    }
-
-    pub fn entry(mut self, p: impl Into<PathBuf>) -> Self {
-        self.entries.push(p.into());
-        self
     }
 
     /// Target platform; defaults to the host (x86_64 = amd64). The `BUN_BRIDGE_TARGET` env var wins.
@@ -202,15 +195,16 @@ impl Build {
 
     /// Use this in `build.rs`: it also emits the cargo directives (rerun-if-changed / rustc-env).
     pub fn run_and_emit(self) -> Result<Artifact, Error> {
-        let patterns: Vec<PathBuf> = self.entries.clone();
+        let dir = self.dir.clone();
         let art = self.run()?;
-        // Static prefix directory of each glob, so newly added files also retrigger the build
-        for p in &patterns {
-            if glob::is_glob(p) {
-                println!("cargo:rerun-if-changed={}", glob::static_root(p).display());
-            }
-        }
-        // Every actual entry file, so content edits retrigger the build
+        // The directory itself, so newly added or removed files also retrigger the build
+        let abs_dir = if dir.is_absolute() {
+            dir
+        } else {
+            manifest_root().join(dir)
+        };
+        println!("cargo:rerun-if-changed={}", abs_dir.display());
+        // Every scanned file, so content edits retrigger the build
         for p in &art.entries {
             println!("cargo:rerun-if-changed={}", p.display());
         }
@@ -222,47 +216,35 @@ impl Build {
         Ok(art)
     }
 
-    /// Expand a pattern into (file, naming base directory).
+    /// Collect (file, naming base) pairs: recursive walk of the entry directory.
     ///
-    /// - glob: base = the pattern's static prefix (`src/**/*.ts` -> `src`); names carry only the sub-path
-    /// - literal path: base = project root, so names carry the full relative path (safest without a declared origin)
-    fn resolve_entries(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
-        let root = manifest_root();
-        let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for e in &self.entries {
-            if glob::is_glob(e) {
-                let hit = glob::expand(e, &root);
-                if hit.is_empty() {
-                    return Err(Error::NoMatch(e.display().to_string()));
-                }
-                let base = glob::static_root(e);
-                let base_abs = if base.is_absolute() || root.as_os_str().is_empty() {
-                    base
-                } else {
-                    root.join(base)
-                };
-                eprintln!("[bun-bridge] {} -> {} file(s)", e.display(), hit.len());
-                for f in hit {
-                    out.push((f, base_abs.clone()));
-                }
-            } else {
-                out.push((e.clone(), root.clone()));
-            }
+    /// The naming base is the directory itself, so `src/user/api.ts` becomes `user.api.<fn>`.
+    fn collect_files(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+        let dir = if self.dir.is_absolute() {
+            self.dir.clone()
+        } else {
+            manifest_root().join(&self.dir)
+        };
+        if !dir.is_dir() {
+            return Err(Error::NotDir(self.dir.display().to_string()));
         }
-        // A literal path and a glob hit may overlap
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|(p, _)| seen.insert(p.clone()));
-        Ok(out)
-    }
-
-    fn run_inner(self, skip_compile: bool) -> Result<Artifact, Error> {
-        if self.entries.is_empty() {
-            return Err(Error::NoEntries);
-        }
-        let files = self.resolve_entries()?;
+        let base = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+        let mut files = Vec::new();
+        walk(&base, &mut files)?;
+        files.sort();
         if files.is_empty() {
             return Err(Error::NoEntries);
         }
+        eprintln!(
+            "[bun-bridge] {} -> {} file(s)",
+            self.dir.display(),
+            files.len()
+        );
+        Ok(files.into_iter().map(|f| (f, base.clone())).collect())
+    }
+
+    fn run_inner(self, skip_compile: bool) -> Result<Artifact, Error> {
+        let files = self.collect_files()?;
         let out = self
             .out
             .clone()
@@ -373,12 +355,49 @@ impl Build {
     }
 }
 
-/// Project root: the base for method prefixes and glob-relative paths
+/// Project root: the base for the entry directory and for method prefixes
 fn manifest_root() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Recursive walk, depth first, sorted by name at every level (deterministic output)
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut items: Vec<std::fs::DirEntry> = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        items.push(e?);
+    }
+    items.sort_by_key(|e| e.file_name());
+    for e in items {
+        let p = e.path();
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            // Dependencies and tooling directories never hold bridge exports
+            if name == "node_modules" || name.starts_with('.') {
+                continue;
+            }
+            walk(&p, out)?;
+        } else if ft.is_file() && is_source(&p) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// `.ts` / `.js` count; `.d.ts` is declarations only (no runtime body), so it is skipped
+fn is_source(p: &Path) -> bool {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".d.ts") {
+        return false;
+    }
+    name.ends_with(".ts") || name.ends_with(".js")
 }
 
 /// File -> method prefix (relative to the naming base): `src/user/api.ts` against `src` gives `user.api`.

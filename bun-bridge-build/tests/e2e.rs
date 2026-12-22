@@ -1,4 +1,4 @@
-// Build-time behavior end to end: glob expansion, method table, duplicate names and no-match fail-close.
+// Build-time behavior end to end: directory scan, method table, duplicate names and fail-closed cases.
 // bun is never invoked (generate_only), so no Bun toolchain is required.
 
 use std::path::PathBuf;
@@ -11,8 +11,8 @@ fn tempdir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn glob_collects_every_file_and_method() {
-    let root = tempdir("glob");
+fn dir_collects_ts_and_js_at_any_depth() {
+    let root = tempdir("dir");
     std::fs::write(
         root.join("src/a.ts"),
         "export function add(a: number, b: number): number { return a + b; }\n\
@@ -24,29 +24,44 @@ fn glob_collects_every_file_and_method() {
         "export const rev = (s: string): string => s;\n",
     )
     .unwrap();
-    std::fs::write(root.join("src/skip.js"), "export function nope() {}\n").unwrap();
+    // Plain JS takes its signature from JSDoc
+    std::fs::write(
+        root.join("src/nested/c.js"),
+        "/** @param {string} s @returns {string} */\nexport function shout(s) { return s + \"!\"; }\n",
+    )
+    .unwrap();
+    // Not collected: declarations only, dependencies, and an export with no types at all
+    std::fs::write(root.join("src/a.d.ts"), "export declare function typed(a: string): string;\n")
+        .unwrap();
+    std::fs::create_dir_all(root.join("src/node_modules")).unwrap();
+    std::fs::write(
+        root.join("src/node_modules/dep.js"),
+        "/** @returns {number} */\nexport function dep() { return 1; }\n",
+    )
+    .unwrap();
 
     let out = root.join("out");
-    let art = bun_bridge_build::Build::new([root.join("src/**/*.ts").to_string_lossy().to_string()])
+    let art = bun_bridge_build::Build::new(root.join("src"))
         .out_dir(&out)
         .generate_only()
         .expect("build");
 
-    assert_eq!(art.entries.len(), 2, "{:?}", art.entries);
-    // Names carry the relative path prefix (base = the glob's static prefix, src)
+    assert_eq!(art.entries.len(), 3, "{:?}", art.entries);
     let mut names: Vec<&str> = art.methods.iter().map(|m| m.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, vec!["a.add", "a.upper", "nested.b.rev"], "{names:?}");
-    let mut origs: Vec<&str> = art.methods.iter().map(|m| m.orig.as_str()).collect();
-    origs.sort();
-    assert_eq!(origs, vec!["add", "rev", "upper"], "{origs:?}");
+    assert_eq!(
+        names,
+        vec!["a.add", "a.upper", "nested.b.rev", "nested.c.shout"],
+        "{names:?}"
+    );
+    // A JS signature came from JSDoc, so the wire type is `s`, not the JSON fallback `j`
+    let shout = art.methods.iter().find(|m| m.orig == "shout").unwrap();
+    assert_eq!((shout.params.as_str(), shout.ret.as_str()), ("s", "s"));
     assert!(art.skipped);
 
     let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
     assert!(entry.contains("import * as m0 from"), "{entry}");
-    assert!(entry.contains("import * as m1 from"), "{entry}");
-    // Sync functions get a sync wrapper; only async ones await
-    // The wire name is prefixed while the call still targets the original export
+    assert!(entry.contains("import * as m2 from"), "{entry}");
     assert!(entry.contains("\"a.add\""), "{entry}");
     assert!(entry.contains("=> m0.add(p[0] as number"), "{entry}");
     assert!(entry.contains("async (p: any[]"), "{entry}");
@@ -61,7 +76,7 @@ fn same_name_in_two_files_does_not_collide() {
     std::fs::write(root.join("src/a.ts"), "export function same(): void {}\n").unwrap();
     std::fs::write(root.join("src/nested/b.ts"), "export function same(): void {}\n").unwrap();
 
-    let art = bun_bridge_build::Build::new([root.join("src/**/*.ts").to_string_lossy().to_string()])
+    let art = bun_bridge_build::Build::new(root.join("src"))
         .out_dir(root.join("out"))
         .generate_only()
         .expect("build");
@@ -81,7 +96,7 @@ fn duplicate_in_same_file_is_rejected() {
     )
     .unwrap();
 
-    let err = bun_bridge_build::Build::new([root.join("src/**/*.ts").to_string_lossy().to_string()])
+    let err = bun_bridge_build::Build::new(root.join("src"))
         .out_dir(root.join("out"))
         .generate_only()
         .expect_err("should reject");
@@ -98,7 +113,7 @@ fn flat_names_keeps_original_names_and_can_collide() {
     std::fs::write(root.join("src/a.ts"), "export function same(): void {}\n").unwrap();
     std::fs::write(root.join("src/nested/b.ts"), "export function same(): void {}\n").unwrap();
 
-    let err = bun_bridge_build::Build::new([root.join("src/**/*.ts").to_string_lossy().to_string()])
+    let err = bun_bridge_build::Build::new(root.join("src"))
         .flat_names()
         .out_dir(root.join("out"))
         .generate_only()
@@ -109,17 +124,43 @@ fn flat_names_keeps_original_names_and_can_collide() {
 }
 
 #[test]
-fn glob_without_match_fails_closed() {
-    let root = tempdir("nomatch");
-    std::fs::write(root.join("src/a.ts"), "export function f(): void {}\n").unwrap();
+fn missing_dir_fails_closed() {
+    let root = tempdir("nodir");
+    let err = bun_bridge_build::Build::new(root.join("src/does_not_exist"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .expect_err("should reject");
+    assert!(err.to_string().contains("is not a directory"), "{err}");
 
-    let err = bun_bridge_build::Build::new([
-        root.join("src/**/*.tsx").to_string_lossy().to_string(),
-    ])
-    .out_dir(root.join("out"))
-    .generate_only()
-    .expect_err("should reject");
-    assert!(err.to_string().contains("matched no files"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dir_without_sources_fails_closed() {
+    let root = tempdir("emptydir");
+    std::fs::write(root.join("src/readme.md"), "nothing to bridge\n").unwrap();
+
+    let err = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .expect_err("should reject");
+    assert!(err.to_string().contains("no .ts or .js file"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn js_without_jsdoc_reports_the_file_and_line() {
+    let root = tempdir("nojsdoc");
+    std::fs::write(root.join("src/a.js"), "export function add(a, b) { return a + b; }\n").unwrap();
+
+    let err = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .expect_err("should reject");
+    let msg = err.to_string();
+    assert!(msg.contains("a.js"), "{msg}");
+    assert!(msg.contains("JSDoc"), "{msg}");
 
     let _ = std::fs::remove_dir_all(&root);
 }

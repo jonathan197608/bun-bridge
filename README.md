@@ -10,8 +10,8 @@ Duplex function-call bridge between a **Rust host process** and a **Bun child pr
 - Hard rule: **a method name belongs to exactly one side**. A name implemented on both sides fails startup with `duplicate method`.
 
 ```rust
-// build.rs -- scan exported TS functions (glob supported), emit the child entry, compile it
-bun_bridge_build::Build::new(["src/**/*.ts"]).run_and_emit()?;
+// build.rs -- scan every exported TS/JS function under src/, emit the child entry, compile it
+bun_bridge_build::Build::new("src").run_and_emit()?;
 
 // main.rs -- start; the child path was injected by build.rs (bun_bridge::child!())
 let bridge = bun_bridge::Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
@@ -26,6 +26,12 @@ let n = bridge.call("api.add", serde_json::json!([1, 2])).await?.into_val();
 // src/api.ts -- only exported functions are bridged (sync or async)
 export function add(a: number, b: number): number { return a + b; }
 export async function upper(s: string): Promise<string> { return s.toUpperCase(); }
+```
+
+```js
+// src/plain/text.js -- plain JS works too; the signature comes from JSDoc
+/** @param {string} s  @returns {string} */
+export function shout(s) { return s.toUpperCase() + "!"; }
 ```
 
 ## The two crates
@@ -48,52 +54,65 @@ export async function upper(s: string): Promise<string> { return s.toUpperCase()
 
 When the child returns a `Uint8Array` / `Buffer` the reply uses `RT_B`, **never JSON**, so 100 MB payloads do not inflate.
 
-## Entry patterns: glob
+## Entry: one directory
 
 ```rust
-Build::new(["src/**/*.ts"])                 // any depth, including zero levels
-Build::new(["src/*.ts", "lib/extra.ts"])    // mix globs and literal paths freely
+Build::new("src")            // relative to CARGO_MANIFEST_DIR
+Build::new("src/bridge")     // any subdirectory works the same way
 ```
 
-| syntax | meaning |
-|---|---|
-| `*` | any run of characters inside one segment (never `/`) |
-| `?` | one character inside a segment |
-| `**` | any number of directory levels, including zero (`src/**/*.ts` matches `src/a.ts`) |
-
+- The directory is walked **recursively**; every `.ts` and `.js` inside is scanned.
+- `.d.ts` (declarations only, no runtime body), `node_modules`, and dot-directories are skipped.
 - Relative paths resolve against `CARGO_MANIFEST_DIR`; `build.rs` never worries about cwd.
-- Expansions are **sorted and deduplicated**, so codegen order is stable.
-- A pattern that matches **nothing fails the build** (`matched no files`) instead of emitting an empty child.
-- `[...]` character classes and `{a,b}` brace expansion are unsupported; write more patterns instead.
-- Method names must be **globally unique** across files; a clash reports `duplicate method`.
-- `cargo:rerun-if-changed` watches both the static prefix directory (new files retrigger) and every matched file (edits retrigger).
+- Files are **sorted**, so the generated entry and the method order are deterministic.
+- A missing directory fails with `is not a directory`; a directory with no `.ts`/`.js` fails with `no .ts or .js file found`. Neither silently emits an empty child.
+- `cargo:rerun-if-changed` watches the directory (new or deleted files retrigger) and every scanned file (edits retrigger).
 
 ## Method naming
-| entry pattern | file | function | wire name |
+| entry dir | file | function | wire name |
 |---|---|---|---|
-| `src/**/*.ts` | `src/api.ts` | `add` | `api.add` |
-| `src/**/*.ts` | `src/user/db/api.ts` | `get` | `user.db.api.get` |
-| `src/api.ts` (literal) | `src/api.ts` | `add` | `src.api.add` |
-| `../other/api.ts` (outside) | - | `add` | `api.add` |
+| `src` | `src/api.ts` | `add` | `api.add` |
+| `src` | `src/user/db/api.ts` | `get` | `user.db.api.get` |
+| `src` | `src/plain/text.js` | `shout` | `plain.text.shout` |
+| `../shared/src` | `../shared/src/api.ts` | `add` | `api.add` |
 
-- A glob is based on its **static prefix** (`src/**/*.ts` -> `src`); a literal path is based on the **project root**; when neither resolves, the file name is used.
-- The extension is dropped, path separators become `.`, and `-` becomes `_`.
+- Names are relative to the **entry directory**, the extension is dropped, separators become `.`, and `-` becomes `_`.
 - Different directories can therefore reuse `get`; only **two same-name exports in one file** report `duplicate method` (with both file names and line numbers).
-- `Build::new([...]).flat_names()` returns to bare function names for single-file projects; cross-file clashes then fail at once.
+- `Build::new("src").flat_names()` returns to bare function names; cross-file clashes then fail at once.
 
 **CJK / UTF-8 names work.** `src/示例目录/演示模块.ts` exporting `求和` becomes `示例目录.演示模块.求和`. Names are UTF-8 byte strings and never turned into identifiers; the limit is 4096 bytes (the `HI` length field is `u16`, and CJK costs 3 bytes per char), and anything longer fails the build.
 
 ## Type mapping (child-side scanning)
 
-| TS argument type | wire | what JS receives |
-|---|---|---|
-| `string` / `String` | `s` | `string` |
-| `Uint8Array` / `Buffer` / `ArrayBuffer` / `ArrayBufferLike` / `ArrayBufferView` | `y` | zero-copy `Uint8Array` over the mapping |
-| `number` | `n` | `number` |
-| `boolean` | `b` | `boolean` |
-| `null` / `undefined` | `z` | `null` |
+Types come from an inline annotation in `.ts`, or from the JSDoc block above the export in `.js`.
 
-`void` is additionally allowed as a return type (`v`). **Any other type (object, array, union, generic) fails at compile time** - `JSON.stringify` it into a string first.
+| TS / JSDoc type | wire | what JS receives |
+|---|---|---|
+| `string` / `String` / `{string}` | `s` | `string` |
+| `Uint8Array` / `Buffer` / `ArrayBuffer` / `ArrayBufferLike` / `ArrayBufferView` (also inside `{}`) | `y` | zero-copy `Uint8Array` over the mapping |
+| `number` / `Number` / `{number}` | `n` | `number` |
+| `boolean` / `Boolean` / `{boolean}` | `b` | `boolean` |
+| `null` / `undefined` / `{null}` / `{undefined}` | `z` | `null` |
+
+`void` is additionally allowed as a return type (`v`). `Promise<T>` (or `{Promise<T>}`) is unwrapped and makes the wrapper async. A union that only adds `null` / `undefined` (`string | undefined`, `?string`) is simplified first. **Any other type (object, array, real union, generic) fails at build time** - `JSON.stringify` it into a string first.
+
+## Plain JavaScript via JSDoc
+
+`.js` files cannot carry inline annotations (bun rejects them: `TS8010: Type annotations can only be used in TypeScript files`), so the scanner falls back to the JSDoc block that sits immediately above the export:
+
+```js
+/**
+ * @param {string} s
+ * @param {Uint8Array} blob
+ * @returns {Promise<string>}
+ */
+export async function handle(s, blob) { ... }
+```
+
+- Inline annotations always win over JSDoc, so mixed `.ts` / `.js` trees behave predictably.
+- Supported tags: `@param {Type} name`, `@param {Type} [name]`, `@param {Type} [name=default]`, `@returns {Type}` / `@return {Type}`. Several tags on one line are fine.
+- A block only applies to the export right below it; an export with no annotation and no JSDoc fails the build with the file and line, naming the parameter.
+- `@param {?string}` (Closure nullable) and `@returns {void}` are understood; `{object}` / `{Array}` are not.
 
 ## Performance (measured, single machine, /dev/shm)
 
@@ -162,7 +181,7 @@ When slots run out the **sender waits** (no fallback to the pipe, no fragmentati
 The library knows **nothing about your business**: no corpus paths, no corpus content, no internal hosts. Your business TS lives in your own repository and is passed in:
 
 ```rust
-Build::new(["src/api.ts"])   // relative to your project
+Build::new("src")            // relative to your project
 ```
 
 Before publishing:
@@ -176,4 +195,4 @@ The concrete deny-list lives in the repository variable `GUARD_PATTERN` and is *
 
 ## Status
 
-v0.1: protocol v6.3 (fixed-length frames + shared memory + method-table negotiation + single ownership of names). End-to-end example in `examples/demo`, performance baseline in `examples/bench`.
+v0.2: entry is one directory (recursive `.ts` + `.js` scan, JSDoc types for plain JS); protocol v6.3 (fixed-length frames + shared memory + method-table negotiation + single ownership of names). End-to-end example in `examples/demo`, performance baseline in `examples/bench`.
