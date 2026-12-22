@@ -1,6 +1,6 @@
 name: publish
 
-# 打 tag（v0.1.0）→ 两个 crate 依次发到 crates.io
+# Push a tag like v0.1.0 -> both crates are published to crates.io in order.
 on:
   push:
     tags: ["v*"]
@@ -11,24 +11,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: 版本一致性
+      # `cargo test --workspace` compiles examples/*, whose build scripts invoke
+      # `bun compile`; without Bun the build fails with the "cannot find the bun
+      # executable" error. Keep this in sync with ci.yml.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - name: Version check
         run: |
           tag="${GITHUB_REF#refs/tags/v}"
           ws=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           test "$tag" = "$ws" || { echo "tag $tag != workspace $ws"; exit 1; }
       - name: cargo test
-        run: cargo test --workspace
-      - name: package 预检
+        run: |
+          rm -f /dev/shm/*.shm || true
+          RPC_SHM_SLOT=$((32<<20)) RPC_SHM_COUNT=8 cargo test --workspace
+      - name: package precheck
         run: |
           cargo package -p bun-bridge --no-verify --list
           cargo package -p bun-bridge-build --no-verify --list
-      - name: publish bun-bridge
-        run: cargo publish -p bun-bridge --token "$CARGO_REGISTRY_TOKEN"
+      - name: Check registry token
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: 等索引
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is empty - add it under Settings > Secrets and variables > Actions > Repository secrets (token needs the publish-new scope)"
+            exit 1
+          fi
+          echo "token present: ${#CARGO_REGISTRY_TOKEN} chars"
+      - name: publish bun-bridge
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p bun-bridge --token "$CARGO_REGISTRY_TOKEN"
+      - name: Wait for index
         run: sleep 30
       - name: publish bun-bridge-build
-        run: cargo publish -p bun-bridge-build --token "$CARGO_REGISTRY_TOKEN"
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p bun-bridge-build --token "$CARGO_REGISTRY_TOKEN"
