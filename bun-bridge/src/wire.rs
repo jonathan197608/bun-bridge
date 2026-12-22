@@ -227,7 +227,7 @@ mod tests {
     /// 超过 255 字节会静默截断；这里锁住 >255 字节也能完整往返。
     #[test]
     fn hi_roundtrip_long_cjk_name() {
-        let long = format!("{}.求和", "数据处理与订单导出模块".repeat(10)); // 60 字 ≈ 180B + 6B
+        let long = format!("{}.求和", "示例目录与演示模块".repeat(10)); // 60 字 ≈ 180B + 6B
         assert!(long.len() > 255, "用例得足够长，len={}", long.len());
         let entries = vec![sig(&long), sig("api.add")];
         let frame = build_hi(&entries);
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn hi_roundtrip_plain() {
-        let entries = vec![sig("api.add"), sig("数据处理.订单导出.打招呼")];
+        let entries = vec![sig("api.add"), sig("示例目录.演示模块.打招呼")];
         let frame = build_hi(&entries);
         let back = parse_hi(&frame[4..]).unwrap();
         assert_eq!(back, entries);

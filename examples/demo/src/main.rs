@@ -36,19 +36,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let s = bridge.call("api.upper", json!(["hello bun"])).await?;
     println!("upper = {s}");
 
-    // 中文目录名 + 中文文件名 + 中文函数名（方法论名 = 数据处理.订单导出.求和）
+    // 中文目录名 + 中文文件名 + 中文函数名（方法名 = 示例目录.演示模块.求和）
     let c = bridge
-        .call("数据处理.订单导出.求和", json!([20, 22]))
+        .call("示例目录.演示模块.求和", json!([20, 22]))
         .await?;
     println!("中文文件.求和(20,22) = {c}");
     let g = bridge
-        .call("数据处理.订单导出.打招呼", json!(["世界"]))
+        .call("示例目录.演示模块.打招呼", json!(["世界"]))
         .await?;
     println!("中文文件.打招呼 = {g}");
     // 中文名 + async + 字符串（走共享内存）
     let big = "中文长串".repeat(2000);
     let e = bridge
-        .call("数据处理.订单导出.延迟回显", json!([big, 1]))
+        .call("示例目录.演示模块.延迟回显", json!([big, 1]))
         .await?;
     let e_len = e.as_str().map(|x| x.chars().count()).unwrap_or(0);
     println!("中文文件.延迟回显 = {e_len} 个字符");

@@ -19,7 +19,7 @@ export function mix(s: string, blob: Uint8Array, n: number, b: boolean, z: null)
   return { s, ylen: blob.length, n, b, znull: z === null };
 }
 
-// 字节回程（RT_B），上限 1 MiB
+// 字节回程（RT_B）：不经 JSON，大小只受 shm 槽位约束
 export function bytes(b: Uint8Array): Uint8Array {
   return b;
 }
