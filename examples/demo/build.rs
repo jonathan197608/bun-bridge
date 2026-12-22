@@ -4,10 +4,11 @@ fn main() {
         .run_and_emit()
         .expect("bun-bridge build failed");
     eprintln!(
-        "[demo] target={} entries={} methods={}",
+        "[demo] target={} entries={} methods={} hidden={}",
         art.target,
         art.entries.len(),
-        art.methods.len()
+        art.methods.len(),
+        art.hidden.len()
     );
     for m in &art.methods {
         eprintln!("  {} ({}) -> {}", m.name, m.params, m.ret);

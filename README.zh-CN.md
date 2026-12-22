@@ -85,6 +85,32 @@ Build::new("src/bridge")     // 子目录一样有效
 
 **中文/UTF-8 名：支持。** `src/示例目录/演示模块.ts` 里的 `求和` → `示例目录.演示模块.求和`。方法名全程是 UTF-8 字节串，不做标识符化；长度上限 4096 字节（`HI` 帧长度字段 `u16`，中文 3 字节/字），超了构建期报错。
 
+## 内部导出不进桥
+
+一个 export **被扫描集合里的其他文件 import** 时，它属于内部实现，不注册成方法：
+
+```ts
+// src/util.ts —— 被 api.ts import，所以是内部函数
+export function helper(a: number): number { return a + 1 }
+
+// src/api.ts —— 会暴露给 Rust
+import { helper } from "./util";
+export function add(a: number, b: number): number { return helper(a + b) }
+```
+
+| 源码写法 | 解析目标 | 效果 |
+|---|---|---|
+| `import { helper } from "./util"` | `util.ts` / `util.js` / `util/index.*` | 隐藏 `util.helper` |
+| `import { helper } from "./util.js"`（NodeNext 风格，实际文件是 `util.ts`） | `util.ts` | 隐藏 |
+| `import * as u from "./util"` 且用了 `u.helper()` | 按成员访问判定 | 只隐藏 `helper` |
+| `export * from "./util"` | 再导出 | `util` 的全部导出都隐藏 |
+| `import type { T } from "./util"` | 纯类型，运行时抹掉 | 不隐藏 |
+| `import { read } from "node:fs"` / 路径别名 | 不在扫描集合内 | 不隐藏 |
+
+- `Build::keep_internal(true)` 可以把它们全部重新暴露。
+- 构建会打一条 `cargo:warning` 列出每个被隐藏的方法，`Artifact::hidden` 也是同一份列表，不会静默消失。
+- 另一种做法是改名：真要给 Rust 调用，就别让同目录其他文件 import 它，或者把它挪出入口目录。
+
 ## 类型映射（子端扫描规则）
 
 类型来源：`.ts` 取内联注解，`.js` 取紧邻导出上方的 JSDoc。

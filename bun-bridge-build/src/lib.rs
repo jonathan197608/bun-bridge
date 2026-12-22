@@ -16,6 +16,7 @@
 
 pub mod bun;
 pub mod codegen;
+pub mod imports;
 pub mod scan;
 
 use std::fmt;
@@ -87,6 +88,8 @@ pub struct Artifact {
     pub entries: Vec<PathBuf>,
     /// Scanned methods (name + signature); order matches codegen
     pub methods: Vec<FnSig>,
+    /// Methods that were dropped because another file in the scan set imports them
+    pub hidden: Vec<String>,
     /// bun target, e.g. `bun-linux-x64`
     pub target: String,
     /// Whether compilation was skipped because of `BUN_BRIDGE_SKIP=1`
@@ -119,6 +122,7 @@ pub struct Build {
     minify: bool,
     aot: bool,
     flat_names: bool,
+    keep_internal: bool,
 }
 
 impl Build {
@@ -139,6 +143,7 @@ impl Build {
             minify: true,
             aot: true,
             flat_names: false,
+            keep_internal: false,
         }
     }
 
@@ -180,6 +185,15 @@ impl Build {
     /// Only turn it off for a single file or when you control naming yourself.
     pub fn flat_names(mut self) -> Self {
         self.flat_names = true;
+        self
+    }
+
+    /// Also expose exports that another file imports (default: those are internal and stay hidden).
+    ///
+    /// The default treats "exported here, imported there" as an implementation detail: only exports
+    /// nothing else in the scan set imports become bridge methods. Turn this on to bridge everything.
+    pub fn keep_internal(mut self, on: bool) -> Self {
+        self.keep_internal = on;
         self
     }
 
@@ -255,8 +269,19 @@ impl Build {
         // 1. Protocol runtime (matches the bun-bridge runtime version one to one, embedded as-is)
         write_runtime(&out)?;
 
-        // 2. Scan
+        // 2. Which exports are internal (imported by another file), then scan
+        let canon: Vec<PathBuf> = files
+            .iter()
+            .map(|(e, _)| canon(e))
+            .collect();
+        let internals = if self.keep_internal {
+            std::collections::HashSet::new()
+        } else {
+            imports::referenced(&canon)?
+        };
+
         let mut all: Vec<(usize, FnSig)> = Vec::new();
+        let mut hidden: Vec<String> = Vec::new();
         for (idx, (e, base)) in files.iter().enumerate() {
             let abs = std::path::absolute(e).unwrap_or_else(|_| e.clone());
             let fns = scan::scan_file(&abs)?;
@@ -273,6 +298,11 @@ impl Build {
                     if !prefix.is_empty() {
                         f.name = format!("{prefix}.{}", f.orig);
                     }
+                }
+                // An export another file imports is a helper, not bridge surface
+                if imports::is_internal(&internals, &canon[idx], &f.orig) {
+                    hidden.push(f.name);
+                    continue;
                 }
                 if let Some((_, g)) = all.iter().find(|(_, g)| g.name == f.name) {
                     return Err(Error::Duplicate(format!(
@@ -301,6 +331,16 @@ impl Build {
                 f.name_src = abs.display().to_string();
                 all.push((idx, f));
             }
+        }
+
+        if !hidden.is_empty() {
+            hidden.sort();
+            // cargo:warning so the message survives a successful build (build-script stderr is swallowed)
+            println!(
+                "cargo:warning=bun-bridge: {} internal export(s) not exposed (imported by another file; Build::keep_internal(true) to include them): {}",
+                hidden.len(),
+                hidden.join(", ")
+            );
         }
 
         // 3. Emit the entry
@@ -349,10 +389,18 @@ impl Build {
             entry_ts,
             entries: entries_abs,
             methods: all.into_iter().map(|(_, f)| f).collect(),
+            hidden,
             target,
             skipped: skip_compile,
         })
     }
+}
+
+/// Canonical path when the file exists; import resolution compares canonical paths
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p)
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Project root: the base for the entry directory and for method prefixes

@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "bun-bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "memmap2",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "bun-bridge-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bun-bridge",
  "bun-bridge-build",
@@ -25,11 +25,11 @@ dependencies = [
 
 [[package]]
 name = "bun-bridge-build"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "bun-bridge-demo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bun-bridge",
  "bun-bridge-build",

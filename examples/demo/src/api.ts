@@ -1,3 +1,5 @@
+import { trim } from "./util/format";
+
 // Example business module: only exported functions are bridged to the child.
 // Contract: arguments and return values are one of the five scalars (string / number / boolean / null / Uint8Array);
 // stringify anything else first.
@@ -7,7 +9,7 @@ export function add(a: number, b: number): number {
 }
 
 export async function upper(s: string): Promise<string> {
-  return s.toUpperCase();
+  return trim(s).toUpperCase();
 }
 
 export function echoBig(s: string): string {

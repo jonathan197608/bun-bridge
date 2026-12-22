@@ -82,6 +82,32 @@ Build::new("src/bridge")     // any subdirectory works the same way
 
 **CJK / UTF-8 names work.** `src/示例目录/演示模块.ts` exporting `求和` becomes `示例目录.演示模块.求和`. Names are UTF-8 byte strings and never turned into identifiers; the limit is 4096 bytes (the `HI` length field is `u16`, and CJK costs 3 bytes per char), and anything longer fails the build.
 
+## Internal exports stay out of the bridge
+
+An export that **another file in the scan set imports** is an implementation detail, so it is not registered as a method:
+
+```ts
+// src/util.ts -- imported by api.ts, so it is internal
+export function helper(a: number): number { return a + 1 }
+
+// src/api.ts -- bridged
+import { helper } from "./util";
+export function add(a: number, b: number): number { return helper(a + b) }
+```
+
+| what the source does | resolved target | effect |
+|---|---|---|
+| `import { helper } from "./util"` | `util.ts` / `util.js` / `util/index.*` | `util.helper` hidden |
+| `import { helper } from "./util.js"` (NodeNext, file is `util.ts`) | `util.ts` | hidden |
+| `import * as u from "./util"` then `u.helper()` | member access | only `helper` hidden |
+| `export * from "./util"` | re-export | every export of `util` hidden |
+| `import type { T } from "./util"` | types only, erased | nothing hidden |
+| `import { read } from "node:fs"` / path aliases | outside the scan set | nothing hidden |
+
+- `Build::keep_internal(true)` bridges everything again.
+- The build emits a `cargo:warning` listing every hidden method, and `Artifact::hidden` carries the same list, so nothing disappears silently.
+- Renaming is the only other way out: if a helper must be callable from Rust, name it so no sibling imports it, or move it out of the entry directory.
+
 ## Type mapping (child-side scanning)
 
 Types come from an inline annotation in `.ts`, or from the JSDoc block above the export in `.js`.

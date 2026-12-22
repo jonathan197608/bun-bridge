@@ -124,6 +124,45 @@ fn flat_names_keeps_original_names_and_can_collide() {
 }
 
 #[test]
+fn imported_exports_are_internal() {
+    // `helper` is exported but api.ts imports it, so it stays out of the method table
+    let root = tempdir("internal");
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function helper(a: number): number { return a; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "import { helper } from \"./util\";\nexport function add(a: number): number { return helper(a); }\n",
+    )
+    .unwrap();
+
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .expect("build");
+    let names: Vec<&str> = art.methods.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, vec!["a.add"], "{names:?}");
+    assert_eq!(art.hidden, vec!["util.helper".to_string()], "{:?}", art.hidden);
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(!entry.contains("helper"), "{entry}");
+
+    // Opting out bridges everything again
+    let all = bun_bridge_build::Build::new(root.join("src"))
+        .keep_internal(true)
+        .out_dir(root.join("out2"))
+        .generate_only()
+        .expect("build");
+    let mut names: Vec<&str> = all.methods.iter().map(|m| m.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["a.add", "util.helper"], "{names:?}");
+    assert!(all.hidden.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn missing_dir_fails_closed() {
     let root = tempdir("nodir");
     let err = bun_bridge_build::Build::new(root.join("src/does_not_exist"))
