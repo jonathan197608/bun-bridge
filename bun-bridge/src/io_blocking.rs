@@ -1,11 +1,11 @@
-//! 阻塞 IO 线程 + stdout 隔离。
+//! Blocking IO threads + stdout isolation.
 //!
-//! 为什么不直接用 tokio::io::stdin/stdout：
-//! tokio 的 Stdin/Stdout 每次读写都要过一次 blocking 线程池（oneshot 来回），
-//! 单次往返会多出几十微秒。管道本身是 O(µs) 的操作，走裸 fd 就够了。
+//! Why not use tokio::io::stdin/stdout directly:
+//! tokio's Stdin/Stdout hops through the blocking pool on every read and write (a oneshot round trip),
+//! adding tens of microseconds per round trip. A pipe is an O(µs) operation; raw fds are enough.
 //!
-//! 另外 dup2 把 fd1 指向 stderr：业务代码里任何 println! 都落到日志里，
-//! 不可能污染协议通道。这是本方案唯一让人放心的做法。
+//! We also dup2 fd1 onto stderr: any `println!` in user code lands in the log and can never
+//! corrupt the protocol channel.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -14,10 +14,10 @@ use tokio::sync::mpsc;
 
 use crate::rpc::Peer;
 
-/// 帧长上限（只作防御；正常帧 < 200 B）
+/// Frame length cap (defensive only; normal frames are < 200 B)
 pub const MAX_FRAME: usize = 64 << 20;
 
-/// 裸阻塞读一帧：4 B 小端长度 + body。EOF 返回 Ok(None)。
+/// Blocking read of one frame: 4-byte little-endian length + body. Returns Ok(None) on EOF.
 pub fn read_body_sync<R: std::io::Read>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     let mut got = 0usize;
@@ -46,7 +46,7 @@ pub fn read_body_sync<R: std::io::Read>(r: &mut R) -> std::io::Result<Option<Vec
     Ok(Some(buf))
 }
 
-/// 唯一的写者：合批 + 裸 write，避免帧交错、避免 syscall 风暴
+/// The only writer: batching + raw write, so frames never interleave and syscalls stay few
 pub fn spawn_writer<W: Write + Send + 'static>(
     mut out: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
@@ -61,7 +61,7 @@ pub fn spawn_writer<W: Write + Send + 'static>(
                 while let Ok(more) = rx.try_recv() {
                     buf.extend_from_slice(&more);
                     if buf.len() >= 256 * 1024 {
-                        break; // 单次不要写太大，给对端留出读取机会
+                        break; // do not write too much at once; let the peer drain
                     }
                 }
                 if out.write_all(&buf).is_err() | out.flush().is_err() {
@@ -72,8 +72,8 @@ pub fn spawn_writer<W: Write + Send + 'static>(
         .expect("spawn writer")
 }
 
-/// 读线程：切帧 + 直接分发。响应在当前线程就地处理（零跳），
-/// 请求由 Peer 内部丢到 tokio 上（handler 才能 await）。
+/// Reader thread: split frames and dispatch. Responses are handled in place (no hop);
+/// requests are handed to tokio inside Peer so handlers can await.
 pub fn spawn_reader<R: Read + Send + 'static>(
     peer: Arc<Peer>,
     mut input: R,

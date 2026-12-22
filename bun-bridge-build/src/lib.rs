@@ -1,6 +1,6 @@
-//! bun-bridge 的构建期部分：扫描 TS 导出函数 → 生成子端入口 → `bun compile`（AOT 自适应）。
+//! Build-time half of bun-bridge: scan exported TS functions -> emit the child entry -> `bun compile` (AOT when possible).
 //!
-//! 典型用法（使用方的 `build.rs`）：
+//! Typical use, inside the consumer's `build.rs`:
 //!
 //! ```no_run
 //! fn main() {
@@ -10,8 +10,8 @@
 //! }
 //! ```
 //!
-//! 产物路径会以 `cargo:rustc-env=BUN_BRIDGE_CHILD=<abs>` 传给运行时 crate，
-//! 于是业务代码只要 `Bridge::start()`。
+//! The artifact path is exported as `cargo:rustc-env=BUN_BRIDGE_CHILD=<abs>` to the runtime crate,
+//! so user code only needs `Bridge::start()`.
 
 pub mod bun;
 pub mod codegen;
@@ -26,13 +26,13 @@ pub use scan::FnSig;
 #[derive(Debug)]
 pub enum Error {
     NoEntries,
-    /// 通配符一条都没匹配到：fail-close，避免静默生成空子端
+    /// A pattern matched nothing: fail closed instead of silently generating an empty child
     NoMatch(String),
     Io(std::io::Error),
     Scan(scan::ScanError),
-    /// 一个方法名只能有一侧实现；同一个文件的导出里出现两次也算
+    /// A method name belongs to exactly one side; two exports of the same name in one file also count
     Duplicate(String),
-    /// 方法名/签名超长：HI 帧长度字段是 u16，构建期就拒掉，避免线上静默截断
+    /// Name or signature too long: the HI length field is u16, so reject it at build time instead of truncating on the wire
     NameTooLong(String),
     Bun(bun::BunError),
 }
@@ -40,17 +40,17 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NoEntries => write!(f, "没有指定任何 TS 入口文件"),
+            Error::NoEntries => write!(f, "no TS entry files given"),
             Error::NoMatch(p) => write!(
                 f,
-                "通配符 `{p}` 没有匹配到任何文件（相对路径以 CARGO_MANIFEST_DIR 为基准）"
+                "pattern `{p}` matched no files (relative paths resolve against CARGO_MANIFEST_DIR)"
             ),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Scan(e) => write!(f, "scan: {e}"),
             Error::NameTooLong(n) => write!(f, "{n}"),
             Error::Duplicate(n) => write!(
                 f,
-                "duplicate method `{n}`: 一个方法名只能有一侧实现，请重命名或只保留一处"
+                "duplicate method `{n}`: a method name belongs to exactly one side; rename one of them"
             ),
             Error::Bun(e) => write!(f, "{e}"),
         }
@@ -75,25 +75,25 @@ impl From<bun::BunError> for Error {
     }
 }
 
-/// 构建结果
+/// Build outcome
 #[derive(Debug, Clone)]
 pub struct Artifact {
-    /// 子端二进制绝对路径
+    /// Absolute path of the child binary
     pub child: PathBuf,
-    /// 生成的入口 TS
+    /// Generated entry TS file
     pub entry_ts: PathBuf,
-    /// glob 展开后的实际入口文件（绝对路径，已排序去重）
+    /// Entry files after glob expansion (absolute, sorted and deduplicated)
     pub entries: Vec<PathBuf>,
-    /// 扫描到的方法（名字 + 签名），顺序即生成顺序
+    /// Scanned methods (name + signature); order matches codegen
     pub methods: Vec<FnSig>,
-    /// bun 的 target，例如 `bun-linux-x64`
+    /// bun target, e.g. `bun-linux-x64`
     pub target: String,
-    /// 是否因为 `BUN_BRIDGE_SKIP=1` 跳过了编译
+    /// Whether compilation was skipped because of `BUN_BRIDGE_SKIP=1`
     pub skipped: bool,
 }
 
 impl Artifact {
-    /// 把子端二进制拷到指定目录（部署 / 打包 dist 时用），返回新路径。
+    /// Copy the child binary into a directory (for deployment or dist packaging); returns the new path.
     pub fn copy_to(&self, dir: &std::path::Path) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
         let name = self
@@ -121,13 +121,13 @@ pub struct Build {
 }
 
 impl Build {
-    /// 一个或多个 TS 文件，支持 glob：`src/**/*.ts`、`src/*.ts`、`src/api?.ts`。
+    /// One or more TS files, glob supported: `src/**/*.ts`, `src/*.ts`, `src/api?.ts`.
     ///
-    /// - 相对路径以 `CARGO_MANIFEST_DIR` 为基准（`build.rs` 里不用关心 cwd）
-    /// - `**` 跨任意层目录（含 0 层）；`*` / `?` 只在单个路径段内生效
-    /// - 不支持 `[...]` 与 `{a,b}`：需要时多写几条
-    /// - 展开结果按路径排序、去重；一条 glob 都没匹配到 → `Error::NoMatch`
-    /// - 所有文件的方法名必须全局唯一，撞名 → `Error::Duplicate`
+    /// - Relative paths resolve against `CARGO_MANIFEST_DIR` (build.rs need not care about cwd)
+    /// - `**` spans any number of directories (including zero); `*` and `?` stay within one segment
+    /// - Character classes `[...]` and brace expansion `{a,b}` are unsupported; write more patterns instead
+    /// - Results are sorted and deduplicated; a pattern matching nothing yields `Error::NoMatch`
+    /// - Method names must be globally unique across files; a clash yields `Error::Duplicate`
     pub fn new<I, P>(entries: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -149,9 +149,9 @@ impl Build {
         self
     }
 
-    /// 目标平台，默认按宿主推断（x86_64 = amd64）。环境变量 `BUN_BRIDGE_TARGET` 优先。
-    /// 目标平台。既接受 bun 名（`bun-linux-arm64`），也接受 cargo triple（`aarch64-unknown-linux-gnu`）。
-    /// 不设的话按 `TARGET`（`cargo build --target` 的实际目标）→ `HOST` → 编译机推断。
+    /// Target platform; defaults to the host (x86_64 = amd64). The `BUN_BRIDGE_TARGET` env var wins.
+    /// Target platform. Accepts a bun name (`bun-linux-arm64`) or a cargo triple (`aarch64-unknown-linux-gnu`).
+    /// When unset: cargo's `TARGET` (what `cargo build --target` requests), then `HOST`, then build-machine detection.
     pub fn target(mut self, t: impl Into<String>) -> Self {
         self.target = Some(bun::normalize_target(&t.into()));
         self
@@ -172,25 +172,25 @@ impl Build {
         self
     }
 
-    /// 是否用 `--aot` 编译子端（默认 true）。
+    /// Compile the child with `--aot` (default: true).
     ///
-    /// bun 的 `--aot` **不允许跨架构**：`target` 与宿主不一致时会自动降级成普通 `--compile`
-    /// 并打印一行警告（交叉构建产物 81–89 MB，启动走 JIT）。要 AOT 就在目标架构的机器上构建。
+    /// bun's `--aot` **cannot cross-compile**, so a target different from the host falls back to plain `--compile`
+    /// with a warning (the cross-built binary is ~78 MB and starts through JIT). For AOT, build on the target arch.
     pub fn aot(mut self, on: bool) -> Self {
         self.aot = on;
         self
     }
 
-    /// 关掉「路径前缀」：线上方法名只用源码里的函数名（默认是 `<相对路径点分>.<函数名>`）。
+    /// Drop the path prefix: wire names become the bare function name (default is `<dotted relative path>.<fn>`).
     ///
-    /// 默认带前缀是为了跨文件天然不撞名：`src/user/api.ts` 的 `add` → `src.user.api.add`。
-    /// 只有一个文件、或想自己控制命名时才关。
+    /// The prefix keeps names unique across files: `add` in `src/user/api.ts` becomes `src.user.api.add`.
+    /// Only turn it off for a single file or when you control naming yourself.
     pub fn flat_names(mut self) -> Self {
         self.flat_names = true;
         self
     }
 
-    /// 只生成不编译（给 `cargo check` / 离线环境用，也可用 `BUN_BRIDGE_SKIP=1`）
+    /// Generate without compiling (for `cargo check` or offline builds; `BUN_BRIDGE_SKIP=1` also works)
     pub fn generate_only(self) -> Result<Artifact, Error> {
         self.run_inner(true)
     }
@@ -200,17 +200,17 @@ impl Build {
         self.run_inner(skip)
     }
 
-    /// 在 `build.rs` 里用：跑完顺便打印 cargo 指令（rerun-if-changed / rustc-env）。
+    /// Use this in `build.rs`: it also emits the cargo directives (rerun-if-changed / rustc-env).
     pub fn run_and_emit(self) -> Result<Artifact, Error> {
         let patterns: Vec<PathBuf> = self.entries.clone();
         let art = self.run()?;
-        // glob 的静态前缀目录：新增文件也能触发重跑
+        // Static prefix directory of each glob, so newly added files also retrigger the build
         for p in &patterns {
             if glob::is_glob(p) {
                 println!("cargo:rerun-if-changed={}", glob::static_root(p).display());
             }
         }
-        // 每个实际入口文件：内容修改能触发重跑
+        // Every actual entry file, so content edits retrigger the build
         for p in &art.entries {
             println!("cargo:rerun-if-changed={}", p.display());
         }
@@ -222,10 +222,10 @@ impl Build {
         Ok(art)
     }
 
-    /// 把 pattern 展开成 (文件, 命名基准目录)。
+    /// Expand a pattern into (file, naming base directory).
     ///
-    /// - glob：基准 = 该 pattern 的静态前缀目录（`src/**/*.ts` → `src`），方法名只带前缀之后的子路径
-    /// - 字面路径：基准 = 项目根，方法名带完整相对路径（没声明起点，全路径最安全）
+    /// - glob: base = the pattern's static prefix (`src/**/*.ts` -> `src`); names carry only the sub-path
+    /// - literal path: base = project root, so names carry the full relative path (safest without a declared origin)
     fn resolve_entries(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
         let root = manifest_root();
         let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -241,7 +241,7 @@ impl Build {
                 } else {
                     root.join(base)
                 };
-                eprintln!("[bun-bridge] {} → {} 个文件", e.display(), hit.len());
+                eprintln!("[bun-bridge] {} -> {} file(s)", e.display(), hit.len());
                 for f in hit {
                     out.push((f, base_abs.clone()));
                 }
@@ -249,7 +249,7 @@ impl Build {
                 out.push((e.clone(), root.clone()));
             }
         }
-        // 字面路径 + glob 命中可能重复
+        // A literal path and a glob hit may overlap
         let mut seen = std::collections::HashSet::new();
         out.retain(|(p, _)| seen.insert(p.clone()));
         Ok(out)
@@ -270,17 +270,17 @@ impl Build {
             .unwrap_or_else(|| PathBuf::from("target/bun-bridge"));
         std::fs::create_dir_all(&out)?;
 
-        // 1. 协议运行时（与 bun-bridge 运行时版本一一对应，直接内嵌）
+        // 1. Protocol runtime (matches the bun-bridge runtime version one to one, embedded as-is)
         write_runtime(&out)?;
 
-        // 2. 扫描
+        // 2. Scan
         let mut all: Vec<(usize, FnSig)> = Vec::new();
         for (idx, (e, base)) in files.iter().enumerate() {
             let abs = std::path::absolute(e).unwrap_or_else(|_| e.clone());
             let fns = scan::scan_file(&abs)?;
             if fns.is_empty() {
                 eprintln!(
-                    "[bun-bridge] warn: {} 里没有扫描到 export 函数（跳过）",
+                    "[bun-bridge] warn: no exported functions in {} (skipped)",
                     abs.display()
                 );
                 continue;
@@ -294,7 +294,7 @@ impl Build {
                 }
                 if let Some((_, g)) = all.iter().find(|(_, g)| g.name == f.name) {
                     return Err(Error::Duplicate(format!(
-                        "{}（{}:{} 与 {}:{}）",
+                        "{} ({}:{} vs {}:{})",
                         f.name,
                         g.name_src,
                         g.line,
@@ -302,13 +302,13 @@ impl Build {
                         f.line
                     )));
                 }
-                // 中文目录名在 UTF-8 下 3 字节/字，名字很容易变长；HI 帧长度字段上限 u16，
-                // 这里按 4096 字节兜住，超了直接断链而不是让线上截断出一个假名字。
+                // CJK directory names run 3 bytes per char in UTF-8, so names grow fast; the HI length field caps at u16,
+                // so cap at 4096 bytes here and fail the build rather than let the wire truncate a bogus name.
                 const NAME_MAX: usize = 4096;
                 for (what, v) in [("name", &f.name), ("params", &f.params), ("ret", &f.ret)] {
                     if v.len() > NAME_MAX {
                         return Err(Error::NameTooLong(format!(
-                            "方法 {what} 过长（{} 字节 > {NAME_MAX}）：`{}`（{}:{}）",
+                            "method {what} too long ({} bytes > {NAME_MAX}): `{}` ({}:{})",
                             v.len(),
                             f.name,
                             abs.display(),
@@ -321,7 +321,7 @@ impl Build {
             }
         }
 
-        // 3. 生成入口
+        // 3. Emit the entry
         let entries_abs: Vec<PathBuf> = files
             .iter()
             .map(|(e, _)| std::path::absolute(e).unwrap_or_else(|_| e.clone()))
@@ -336,17 +336,17 @@ impl Build {
         let host = bun::host_target();
         let aot = self.aot && target == host;
         if self.aot && !aot {
-            // 必须走 cargo:warning，build script 的 stderr 在正常构建里会被 cargo 吞掉
+            // Must go through cargo:warning; cargo swallows a build script's stderr on successful builds
             println!(
-                "cargo:warning=bun-bridge: target {target} != host {host}，bun 的 --aot 不支持跨架构，已自动改用 bun compile --no-aot（约 78 MB、启动走 JIT）。要 AOT 请在 {target} 机器上构建"
+                "cargo:warning=bun-bridge: target {target} != host {host}; bun --aot cannot cross-compile, so using bun compile --no-aot (~78 MB, JIT startup). Build on a {target} machine for AOT"
             );
         }
         let child = out.join(if cfg!(windows) { "rpc-child.exe" } else { "rpc-child" });
 
-        // 4. 编译
+        // 4. Compile
         if skip_compile {
             eprintln!(
-                "[bun-bridge] BUN_BRIDGE_SKIP=1：只生成 {}，未编译子端",
+                "[bun-bridge] BUN_BRIDGE_SKIP=1: emitted {} only, child not compiled",
                 entry_ts.display()
             );
         } else {
@@ -355,7 +355,7 @@ impl Build {
             }
             bun::compile(&self.bun_bin, &entry_ts, &out, &target, self.minify, aot)?;
             eprintln!(
-                "[bun-bridge] {} 个方法 → {}（target {target}{}）",
+                "[bun-bridge] {} method(s) -> {} (target {target}{})",
                 all.len(),
                 child.display(),
                 if aot { ", aot" } else { ", jit" }
@@ -373,7 +373,7 @@ impl Build {
     }
 }
 
-/// 项目根：方法名前缀与 glob 相对路径都以它为基准
+/// Project root: the base for method prefixes and glob-relative paths
 fn manifest_root() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -381,9 +381,9 @@ fn manifest_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 文件 → 方法名前缀（相对命名基准目录）：`src/user/api.ts` 相对 `src` → `user.api`。
+/// File -> method prefix (relative to the naming base): `src/user/api.ts` against `src` gives `user.api`.
 ///
-/// 若相对化失败（文件在该目录之外），退化成文件名 `api`。
+/// If relativization fails (the file lies outside), fall back to the file name `api`.
 fn name_prefix(p: &Path, root: &Path) -> String {
     let rel = p.strip_prefix(root).unwrap_or(p);
     let rel: &Path = if rel.starts_with("..") {
@@ -410,7 +410,7 @@ const RUNTIME: &[(&str, &str)] = &[
 fn write_runtime(out: &Path) -> std::io::Result<()> {
     for (name, body) in RUNTIME {
         let p = out.join(name);
-        // 只在内容变化时写，避免每次 build 都刷新 mtime 触发重编
+        // Write only on change, so a rebuild is not triggered by a fresh mtime alone
         if std::fs::read_to_string(&p).ok().as_deref() != Some(*body) {
             std::fs::write(p, body)?;
         }

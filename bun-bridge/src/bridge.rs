@@ -1,4 +1,4 @@
-//! 父端（Rust 主进程）的一体化句柄：spawn 子端 + 建 arena + 收发线程 + 生命周期回收。
+//! One-stop handle for the host (Rust parent): spawn the child, create the arena, run the IO threads, reap on drop.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,22 +12,22 @@ use crate::io_blocking;
 use crate::rpc::{Handler, Out, Peer, RpcErr};
 use crate::shm::Shm;
 
-/// 启动参数。全部有环境变量兜底，正常业务只写 `Bridge::start()`。
+/// Startup options. Every field has an env-var fallback; typical code only calls `Bridge::start()`.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
-    /// 子端二进制；默认取编译期注入的 `BUN_BRIDGE_CHILD`，再退回 `BUN_BRIDGE_CHILD` 环境变量。
+    /// Child binary; defaults to the compile-time `BUN_BRIDGE_CHILD`, falling back to the env var of the same name.
     pub child: PathBuf,
-    /// 单槽大小（一个 100 MB 的 base64 约 133 MB，按 1.3× 留余量）
+    /// Bytes per slot (a 100 MB payload is ~133 MB once base64-encoded, hence the 1.3x headroom)
     pub shm_slot: usize,
-    /// 槽位数（硬规则 `count ≥ 2 × 并发 + 2`）
+    /// Number of slots (hard rule: `count >= 2 * concurrency + 2`)
     pub shm_count: usize,
-    /// arena 文件；默认 `<tmp>/bun-bridge-<pid>-<nanos>.shm`
+    /// Arena file; defaults to `<tmp>/bun-bridge-<pid>-<nanos>.shm`
     pub shm_path: Option<PathBuf>,
-    /// 默认调用超时
+    /// Default call timeout
     pub timeout: Duration,
-    /// 追加给子端的命令行参数
+    /// Extra command-line arguments passed to the child
     pub args: Vec<String>,
-    /// 子端 stderr 是否继承父进程（默认继承，日志直接进父端 stderr）
+    /// Whether the child inherits stderr (default: yes, so its logs reach the parent's stderr)
     pub inherit_stderr: bool,
 }
 
@@ -46,7 +46,7 @@ impl Default for BridgeConfig {
 }
 
 impl BridgeConfig {
-    /// 环境变量覆盖：`BUN_BRIDGE_CHILD` / `RPC_SHM` / `RPC_SHM_SLOT` / `RPC_SHM_COUNT` / `BUN_BRIDGE_TIMEOUT_MS`
+    /// Env overrides: `BUN_BRIDGE_CHILD` / `RPC_SHM` / `RPC_SHM_SLOT` / `RPC_SHM_COUNT` / `BUN_BRIDGE_TIMEOUT_MS`
     pub fn from_env() -> Self {
         Self::default()
     }
@@ -56,7 +56,7 @@ impl BridgeConfig {
         self
     }
 
-    /// 大字符串业务：100 MB × 10 并发
+    /// Heavy preset: 100 MB payloads at 10-way concurrency
     pub fn heavy(mut self) -> Self {
         self.shm_slot = 128 << 20;
         self.shm_count = 24;
@@ -69,7 +69,7 @@ fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
-/// 子端默认路径：`BUN_BRIDGE_CHILD` 环境变量 → 主二进制同目录的 `rpc-child`（部署形态）
+/// Default child path: the `BUN_BRIDGE_CHILD` env var, else `rpc-child` next to the main binary (deployed layout)
 fn default_child() -> PathBuf {
     if let Some(p) = std::env::var_os("BUN_BRIDGE_CHILD") {
         return PathBuf::from(p);
@@ -94,7 +94,7 @@ impl std::fmt::Display for BridgeError {
         match self {
             BridgeError::ChildMissing(p) => write!(
                 f,
-                "child binary not found at {} — 检查 build.rs 是否跑了 bun-bridge-build，或设 BUN_BRIDGE_CHILD",
+                "child binary not found at {}: check that build.rs runs bun-bridge-build, or set BUN_BRIDGE_CHILD",
                 p.display()
             ),
             BridgeError::Spawn(e) => write!(f, "spawn failed: {e}"),
@@ -121,12 +121,12 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// 用默认配置启动（子端路径来自 build.rs 注入）。
+    /// Start with default options (child path injected by build.rs).
     pub async fn start() -> Result<Self, BridgeError> {
         Self::start_with(BridgeConfig::default()).await
     }
 
-    /// 显式指定子端路径（开发态常用 `bun_bridge::child!()`）
+    /// Start with an explicit child path (in development usually `bun_bridge::child!()`)
     pub async fn start_at(p: impl Into<PathBuf>) -> Result<Self, BridgeError> {
         Self::start_with(BridgeConfig::default().child(p)).await
     }
@@ -138,7 +138,7 @@ impl Bridge {
         Self::start_with_setup(BridgeConfig::default().child(p), setup).await
     }
 
-    /// 带「父端方法声明」的启动：`setup` 在发 HI 之前执行，所以声明的方法会进协商表。
+    /// Start and declare parent-side methods first: `setup` runs before HI, so its methods join the negotiation.
     ///
     /// ```no_run
     /// # async fn f() -> Result<(), Box<dyn std::error::Error>> {
@@ -169,7 +169,7 @@ impl Bridge {
             return Err(BridgeError::ChildMissing(cfg.child.clone()));
         }
 
-        // 1. arena：父端建，子端 join
+        // 1. Arena: the parent creates it, the child joins
         let shm_path = cfg.shm_path.clone().unwrap_or_else(default_shm_path);
         if let Some(dir) = shm_path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -178,14 +178,14 @@ impl Bridge {
             Ok(s) => Some(Arc::new(s)),
             Err(e) => {
                 eprintln!(
-                    "[bun-bridge] shm unavailable at {}: {e}（字符串/字节将无法传输）",
+                    "[bun-bridge] shm unavailable at {}: {e} (strings and bytes cannot be transferred)",
                     shm_path.display()
                 );
                 None
             }
         };
 
-        // 2. spawn：fd0/fd1 归协议，stderr 留给日志
+        // 2. Spawn: fd0/fd1 belong to the protocol, stderr is left for logs
         let mut cmd = Command::new(&cfg.child);
         cmd.args(&cfg.args)
             .env("RPC_SHM", &shm_path)
@@ -202,7 +202,7 @@ impl Bridge {
         #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
-            // 父端任何方式死亡都不留孤儿
+            // No orphan child, however the parent dies
             cmd.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
@@ -212,16 +212,16 @@ impl Bridge {
         let child_out = child.stdout.take().expect("stdout piped");
         let child_in = child.stdin.take().expect("stdin piped");
 
-        // 3. 端点：父端 id 从 1 起（奇数），子端从 2 起（偶数）
+        // 3. Endpoint: parent ids start at 1 (odd), child ids start at 2 (even)
         let (peer, out_rx) = Peer::new("rust-parent", 8192, shm, 1);
         peer.set_default_timeout(cfg.timeout);
-        // 父端自己的方法必须在发 HI 之前声明，否则进不了协商表
+        // Parent methods must be registered before HI, otherwise they miss the negotiation table
         if let Some(f) = setup {
             f(&peer);
         }
         let writer = io_blocking::spawn_writer(child_in, out_rx);
         let reader = io_blocking::spawn_reader(peer.clone(), child_out);
-        peer.start(); // 发 HI：双方各自声明方法表
+        peer.start(); // send HI: each side declares its method table
 
         Ok(Self {
             peer,
@@ -232,17 +232,17 @@ impl Bridge {
         })
     }
 
-    /// 底层端点（需要 `call_mi` / `blob` 等高级用法时用）
+    /// Underlying endpoint (for advanced use such as `call_mi` / blob helpers)
     pub fn peer(&self) -> &Arc<Peer> {
         &self.peer
     }
 
-    /// 声明一个「Bun 可以调用我」的方法。`params` 每字符一个类型（`s y n b z`），`ret` 是 `s j b v`。
+    /// Declare a method the Bun side may call. One char per param type (`s y n b z`); `ret` is one of `s j b v`.
     pub fn register(&self, name: &str, params: &str, ret: &str, h: Handler) {
         self.peer.register(name, params, ret, h);
     }
 
-    /// 调用子端方法（返回 `Out`：`Val(Value)` 或 `Bytes(Vec<u8>)`）
+    /// Call a child method (returns `Out`: `Val(Value)` or `Bytes(Vec<u8>)`)
     pub async fn call(&self, method: &str, params: Value) -> Result<Out, RpcErr> {
         self.peer.call(method, params).await
     }
@@ -256,7 +256,7 @@ impl Bridge {
         self.peer.call_with_timeout(method, params, timeout).await
     }
 
-    /// 带外置字节的调用：`params` 里对应位置放 `blob_ref(i)`
+    /// Call with out-of-band bytes: put `blob_ref(i)` at the matching position in `params`
     pub async fn call_blob(
         &self,
         method: &str,
@@ -266,27 +266,27 @@ impl Bridge {
         self.peer.call_blob(method, params, blobs).await
     }
 
-    /// 单向通知（不等返回）
+    /// Fire-and-forget notification (no reply awaited)
     pub async fn notify(&self, method: &str, params: Value) -> bool {
         self.peer.notify(method, params).await
     }
 
-    /// 等启动协商完成（`call` 内部也会等，一般不用显式调）
+    /// Wait for startup negotiation (`call` waits too, so this is rarely needed)
     pub async fn wait_ready(&self) -> Result<(), RpcErr> {
         self.peer.wait_ready().await
     }
 
-    /// 协商后的并集方法表（下标即线上 `mi`）
+    /// Negotiated union method table (index equals the wire `mi`)
     pub fn method_table(&self) -> Vec<String> {
         self.peer.method_table()
     }
 
-    /// 子端还活着吗（父端已读到 EOF 时为 false）
+    /// Whether the child is alive (false once the parent reads EOF)
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// 子端 pid（日志 / 监督用）
+    /// Child pid (for logging and supervision)
     pub fn child_pid(&self) -> u32 {
         self.child.id()
     }
@@ -294,7 +294,7 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // 先关端点（让读线程退出），再收子端，最后删 arena
+        // Close the endpoint first so the reader thread exits, then reap the child, then remove the arena
         self.peer.silence();
         self.peer.shutdown_quiet("bridge dropped");
         let _ = self.child.kill();

@@ -1,26 +1,26 @@
-// 定长二进制协议：全部小端。没有 JSON、没有字符串解析，收发都是指针偏移 + memcpy。
+// Fixed-length binary protocol, all little-endian. No JSON, no string parsing: just pointer offsets and memcpy.
 //
-//  帧 = len(u32) + body。enc* 产出整帧（含 len）；read* 吃 body（不含 len）。
-//  头（16 B，body 起点）：
+//  frame = len(u32) + body. enc* produce a whole frame (len included); read* take the body (len excluded).
+//  Header (16 B at the start of the body):
 //    0  kind   u8    1=REQ 2=RES 3=NOTI 4=ACK
-//    1  nargs  u8    仅 REQ/NOTI
-//    2  mi     u16   方法下标
-//    4  id     u32   调用号（父奇子偶），ACK=0
-//    8  rkind  u8    仅 RES：0=none 1=s 2=j 3=b 4=err
-//    9..12 保留（0）
+//    1  nargs  u8    REQ/NOTI only
+//    2  mi     u16   method index
+//    4  id     u32   call id (parent odd, child even); ACK uses 0
+//    8  rkind  u8    RES only: 0=none 1=s 2=j 3=b 4=err
+//    9..12 reserved (0)
 //
-//  REQ/NOTI 体：vals[8×nargs] 紧接头部，types[nargs] 在帧尾
-//  RES    体：slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
-//  ACK    体：n u32 | slot u32 × n
-//  HI     体：count u16 | count × (nlen u8|name|plen u8|params|rlen u8|ret)   ← 启动时交换本端方法表
+//  REQ/NOTI body: vals[8*nargs] right after the header, types[nargs] at the end of the frame
+//  RES    body: slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
+//  ACK    body: n u32 | slot u32 * n
+//  HI     body: count u16 | count * (nlen u16|name|plen u16|params|rlen u16|ret)   <- swap method tables at startup
 export const KIND = { REQ: 1, RES: 2, NOTI: 3, ACK: 4, HI: 5 } as const;
 export const RT = { NONE: 0, S: 1, J: 2, B: 3, ERR: 4 } as const;
 export const AT = { S: 0, Y: 1, N: 2, B: 3, Z: 4 } as const;
 export const HEAD = 16;
-/** 错误消息上限（UTF-8 字节）：超了自动截断并按字符边界收尾，防止业务把大字符串塞进 message */
+/** Error message cap (UTF-8 bytes); longer text is truncated on a char boundary so a stray payload cannot bloat it */
 export const ERR_MSG_MAX = 512;
 
-/** 截断到 ≤ ERR_MSG_MAX 字节，末尾补 "…"；沿 UTF-8 字符边界回退，不会切出坏字节 */
+/** Truncate to <= ERR_MSG_MAX bytes, appending "..."; backs off along UTF-8 boundaries so no bad bytes appear */
 export function cutMsg(s: string): Uint8Array {
   const b = new TextEncoder().encode(s);
   if (b.length <= ERR_MSG_MAX) return b;
@@ -41,7 +41,7 @@ export interface Hdr {
   rkind: number;
 }
 
-/** 解析 body（已去掉 4 B 长度前缀）的定长头 */
+/** Parse the fixed header of a body (4-byte length prefix already stripped) */
 export function readHdr(b: Uint8Array): Hdr {
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   return {
@@ -54,7 +54,7 @@ export function readHdr(b: Uint8Array): Hdr {
   };
 }
 
-/** REQ / NOTI：vals 由调用方按 types 写好（数字 setFloat64，描述符 setUint32） */
+/** REQ / NOTI: the caller fills vals per types (numbers via setFloat64, descriptors via setUint32) */
 export function encCall(
   kind: number,
   mi: number,
@@ -75,7 +75,7 @@ export function encCall(
   return out;
 }
 
-/** RES：一个值（槽下标）或一个错误（只有内联消息） */
+/** RES: one value (slot index) or one error (inline message only) */
 export function encRes(
   id: number,
   rkind: number,
@@ -99,7 +99,7 @@ export function encRes(
   return out;
 }
 
-/** ACK：归还槽位，不需要接收方占槽 */
+/** ACK: return slots; the receiver reserves nothing */
 export function encAck(slots: number[]): Uint8Array {
   const out = new Uint8Array(4 + HEAD + 4 + 4 * slots.length);
   const dv = new DataView(out.buffer);
@@ -117,7 +117,7 @@ export function readRes(b: Uint8Array) {
   const base = HEAD;
   const mlen = dv.getUint16(base + 8, true);
   return {
-    rkind: b[8], // 头里的 rkind
+    rkind: b[8], // rkind from the header
     slot: dv.getUint32(base, true),
     len: dv.getUint32(base + 4, true),
     msg: mlen ? new TextDecoder().decode(new Uint8Array(b.buffer, b.byteOffset + base + 12, mlen)) : "",
@@ -132,16 +132,16 @@ export function readAck(b: Uint8Array): Uint32Array {
   return arr;
 }
 
-/** 本端方法表的一项：名字 + 参数签名 + 返回签名（签名只用于启动期一致性校验） */
+/** One entry of the local method table: name + param sig + return sig (signatures only serve startup checks) */
 export interface SigEntry {
   name: string;
-  /** 每个字符一个参数类型：s 字符串 / y 字节 / n 数字 / b 布尔 / z null；空串 = 无参 */
+  /** One char per argument: s string / y bytes / n number / b bool / z null; empty = no args */
   params: string;
-  /** s 字符串 / j JSON 值 / b 裸字节 / v 空（null） */
+  /** s string / j JSON value / b raw bytes / v void (null) */
   ret: string;
 }
 
-/** HI：把本端方法表整个发过去（名字都很短，直接内联，不走 arena） */
+/** HI: ship the whole local method table (names are short, so inline them instead of using the arena) */
 export function encHi(entries: SigEntry[]): Uint8Array {
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
@@ -150,7 +150,7 @@ export function encHi(entries: SigEntry[]): Uint8Array {
     const n = enc.encode(e.name);
     const p = enc.encode(e.params);
     const r = enc.encode(e.ret);
-    // 长度字段 u16：方法名可能带中文目录名，UTF-8 下 3 字节/字，u8 会静默截断
+    // Length field is u16: CJK path names cost 3 bytes per char in UTF-8, which a u8 would silently truncate
     const item = new Uint8Array(6 + n.length + p.length + r.length);
     const iv = new DataView(item.buffer);
     iv.setUint16(0, n.length, true);
@@ -199,12 +199,12 @@ export function readHi(body: Uint8Array): SigEntry[] {
   return out;
 }
 
-/** 流式解帧：喂 chunk，回调一整帧 body（已去掉 4 字节长度前缀） */
+/** Streaming frame decoder: feed chunks, get whole-frame bodies (4-byte length prefix stripped) */
 export function makeDecoder(onFrame: (body: Uint8Array) => void) {
   let buf = new Uint8Array(0);
   return (chunk: Uint8Array) => {
     if (buf.length === 0) {
-      buf = chunk.slice(); // 拷一份，别持有上游池化 buffer
+      buf = chunk.slice(); // copy, never retain a pooled upstream buffer
     } else {
       const next = new Uint8Array(buf.length + chunk.length);
       next.set(buf, 0);

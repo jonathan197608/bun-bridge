@@ -1,4 +1,4 @@
-// 并发验证：N 个 10 MB 字符串 echo 同时飞，看 Bun 单线程编解码是否成为串行瓶颈
+// Concurrency check: N x 10 MB string echoes in flight, to see whether Bun's single-threaded codec serializes
 use std::time::Instant;
 use bun_bridge::{handler, Bridge, Out};
 use serde_json::json;
@@ -13,15 +13,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mb = 10usize;
     let n = 10usize;
     let s = "x".repeat(mb << 20);
-    // 串行基线
+    // Serial baseline
     let p = json!([&s]);
     let t = Instant::now();
     for _ in 0..n {
         b.call("api.echoBig", p.clone()).await?;
     }
     let seq = t.elapsed();
-    println!("串行 {n} × {mb} MB: {seq:?}  ({:.0} MB/s 双向)", (n * mb * 2) as f64 / seq.as_secs_f64());
-    // 并发
+    println!("serial {n} x {mb} MB: {seq:?}  ({:.0} MB/s both ways)", (n * mb * 2) as f64 / seq.as_secs_f64());
+    // Concurrent
     let t = Instant::now();
     let mut hs = Vec::new();
     for _ in 0..n {
@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = h.await?;
     }
     let par = t.elapsed();
-    println!("并发 {n} × {mb} MB: {par:?}  ({:.0} MB/s 双向)  相对串行 {:.2}×",
+    println!("concurrent {n} x {mb} MB: {par:?}  ({:.0} MB/s both ways)  vs serial {:.2}x",
         (n * mb * 2) as f64 / par.as_secs_f64(), seq.as_secs_f64() / par.as_secs_f64());
     Ok(())
 }

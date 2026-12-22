@@ -1,7 +1,7 @@
-//! 双向 RPC 核心：Peer 同时承担「发请求」和「被请求」两种角色。
+//! Bidirectional RPC core: a Peer both issues requests and serves them.
 //!
-//! 大 payload 走共享内存，小 payload 走管道 —— 这个选择对上层完全透明：
-//! handler 拿到的永远是普通的 serde 结构体。
+//! Large payloads go through shared memory, small ones inline over the pipe; the choice is fully transparent:
+//! handlers always see ordinary serde values.
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -15,14 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use crate::wire;
 use crate::shm::Shm;
 
-/// handler 的返回：普通 JSON 值 / 裸字节（对应 RT_B，零拷贝回程）
+/// A handler's return: a plain JSON value, or raw bytes (RT_B, zero-copy on the way back)
 pub enum Out {
     Val(Value),
     Bytes(Vec<u8>),
 }
 
 impl Out {
-    /// 拿出来当 JSON 值。`Bytes` 会展开成数字数组（大字节请改用 `into_bytes`）
+    /// Take it as a JSON value. `Bytes` expands into an array of numbers, so prefer `into_bytes` for large payloads
     pub fn into_val(self) -> Value {
         match self {
             Out::Val(v) => v,
@@ -30,7 +30,7 @@ impl Out {
         }
     }
 
-    /// 拿出来当裸字节（`Val` 里的字符串按 UTF-8 取字节）
+    /// Take it as raw bytes (a string in `Val` is read as UTF-8)
     pub fn into_bytes(self) -> Vec<u8> {
         match self {
             Out::Bytes(b) => b,
@@ -103,7 +103,7 @@ impl From<bool> for Out {
 pub type Fut = Pin<Box<dyn Future<Output = Result<Out, RpcErr>> + Send>>;
 pub type Handler = Arc<dyn Fn(Value, Arc<Peer>) -> Fut + Send + Sync>;
 
-/// 错误只有 message：线上 ERR 帧也只带文本，没有错误码
+/// Errors carry a message only: the ERR frame on the wire has text and no code
 #[derive(Debug, Clone)]
 pub struct RpcErr {
     pub message: String,
@@ -129,13 +129,13 @@ impl std::fmt::Display for RpcErr {
 
 impl std::error::Error for RpcErr {}
 
-/// 发送侧裸字节占位符：`peer.call_blob(m, json!({"data": blob_ref(0)}), vec![bytes])`
+/// Out-of-band byte placeholder: `peer.call_blob(m, json!({"data": blob_ref(0)}), vec![bytes])`
 pub fn blob_ref(idx: usize) -> Value {
     json!({ "bsend": idx })
 }
 
-/// 参数编码：位置化数组 → (types, 8B 值区, 待外置字节)。
-/// 只允许 5 种标量；结构值请先 JSON.stringify 成字符串传。
+/// Argument encoding: positional array -> (types, 8-byte value area, bytes to send out of band).
+/// Only five scalar kinds are allowed; stringify structured values before passing them.
 struct EncodedArgs {
     types: Vec<u8>,
     vals: Vec<u8>,
@@ -176,16 +176,16 @@ fn encode_args(params: &Value, mut extra: Vec<Vec<u8>>) -> Result<EncodedArgs, R
             Value::Null => e.types[i] = wire::AT_Z,
             _ => {
                 return Err(RpcErr::bad_params(format!(
-                    "arg {i}: 结构值不支持，先 JSON.stringify 再按字符串传"
+                    "arg {i}: structured values are unsupported; JSON.stringify it and pass a string"
                 )))
             }
         }
     }
     Ok(e)
 }
-/// 待归还槽位队列：自己负责把 ack 帧真正写出去（失败重试、有新项再踢一脚）。
-/// 不能用「try_send 失败就攒着等下一次出向帧」——本端可能再无出向帧，
-/// 对端的请求槽收不回去，对端配额打满后双方互等。
+/// Queue of slots awaiting ack: this side must actually push the ack frame out (retry on failure, kick on new items).
+/// Batching until the next outgoing frame is wrong: this side may never send another frame,
+/// so the peer can never reclaim its request slots and both sides block once its quota fills.
 pub struct FreeQ {
     frees: Mutex<Vec<u32>>,
     flag: AtomicBool,
@@ -226,7 +226,7 @@ impl FreeQ {
                         break;
                     }
                     if me.flag.swap(true, Ordering::SeqCst) {
-                        break; // 已被别人接手
+                        break; // already taken by someone else
                     }
                     continue;
                 }
@@ -236,7 +236,7 @@ impl FreeQ {
     }
 }
 
-/// 本端注册的一个方法：签名 + 实现。协议层只认名字与签名，不认识业务。
+/// A method registered locally: signature + implementation. The protocol layer knows names and signatures, not business logic.
 #[derive(Clone)]
 pub struct LocalMethod {
     pub sig: crate::wire::SigEntry,
@@ -248,22 +248,22 @@ pub struct Peer {
     tx: mpsc::Sender<Vec<u8>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Out, RpcErr>>>>,
     next_id: AtomicU64,
-    /// 本端声明的方法表（名字 → 签名 + 实现）
+    /// Locally declared methods (name -> signature + implementation)
     local: Mutex<HashMap<String, LocalMethod>>,
-    /// 协商后的并集表：下标即 mi；idx 是名字 → mi
+    /// Negotiated union: index equals mi; idx maps name -> mi
     table: Mutex<Vec<String>>,
     idx: Mutex<HashMap<String, u16>>,
     ready: tokio::sync::watch::Sender<bool>,
     ready_rx: tokio::sync::watch::Receiver<bool>,
     default_timeout_ms: std::sync::atomic::AtomicU64,
-    /// 读线程不在 runtime 里，spawn 必须用捕获的 handle
+    /// The reader thread lives outside the runtime, so spawn needs a captured handle
     handle: tokio::runtime::Handle,
     shm: Option<Arc<Shm>>,
-    /// 待归还的槽位队列（自带 ack 兜底重试）
+    /// Slots awaiting ack (with a fallback retry that pushes the ack frame)
     frees: Arc<FreeQ>,
-    /// 槽位归还时唤醒等槽的发送方
+    /// Wakes senders waiting for slots when one is freed
     slot_notify: tokio::sync::Notify,
-    /// 槽位满时最多等多久
+    /// How long a sender waits when slots are exhausted
     slot_wait: Duration,
     silent: std::sync::atomic::AtomicBool,
 }
@@ -273,7 +273,7 @@ impl Peer {
         name: &'static str,
         cap: usize,
         shm: Option<Arc<Shm>>,
-        // id 起点：父端 1（奇数）、子端 2（偶数），之后各自 +2
+        // id origin: parent starts at 1 (odd), child at 2 (even); each side then increments by 2
         id_start: u64,
     ) -> (Arc<Peer>, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(cap);
@@ -310,8 +310,8 @@ impl Peer {
         (peer, rx)
     }
 
-    // ---------------- 方法表：注册 + 启动协商 ----------------
-    /// 注册一个方法。params/ret 只用于启动期与对端校验签名，运行期编码是自描述的
+    // ---------------- method table: registration + startup negotiation ----------------
+    /// Register a method. params/ret serve only startup signature checks with the peer; runtime encoding is self-describing
     pub fn register(&self, name: &str, params: &str, ret: &str, handler: Handler) {
         let sig = crate::wire::SigEntry {
             name: name.to_owned(),
@@ -324,7 +324,7 @@ impl Peer {
             .insert(name.to_owned(), LocalMethod { sig, handler });
     }
 
-    /// 本端声明的方法表（HI 帧的内容）
+    /// Locally declared method table (the HI frame payload)
     fn local_table(&self) -> Vec<crate::wire::SigEntry> {
         let mut v: Vec<_> = self
             .local
@@ -337,8 +337,8 @@ impl Peer {
         v
     }
 
-    /// 协商完成后的并集方法表（下标即 mi）
-    /// 默认超时（毫秒）。`call` / `notify` / 握手等待都用它。
+    /// Union method table after negotiation (index equals mi)
+    /// Default timeout in milliseconds; used by `call`, `notify` and the handshake.
     pub fn set_default_timeout(&self, d: Duration) {
         self.default_timeout_ms
             .store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -355,13 +355,13 @@ impl Peer {
         self.table.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 发 HI。父端 spawn 后、子端起读循环前各调一次
+    /// Send HI: once by the parent after spawn, once by the child before its read loop
     pub fn start(&self) {
         let frame = crate::wire::build_hi(&self.local_table());
         let _ = self.tx.try_send(frame);
     }
 
-    /// 等协商完成（业务调用前必须过这一关）
+    /// Wait for negotiation to finish (every business call passes through here)
     async fn await_ready(&self) -> Result<(), RpcErr> {
         let mut rx = self.ready_rx.clone();
         let wait = async {
@@ -384,15 +384,15 @@ impl Peer {
         }
     }
 
-    /// 等协商完成（父端启动后可显式等一次，确认表已就位）
+    /// Wait for negotiation (the parent may await once after startup to confirm the table)
     pub async fn wait_ready(&self) -> Result<(), RpcErr> {
         self.await_ready().await
     }
 
-    /// 收到对端方法表：并集编号 + 签名校验
+    /// Peer method table received: build the union and verify signatures
     fn on_hi(&self, peer: Vec<crate::wire::SigEntry>) {
         let mine = self.local_table();
-        // 铁律：一个方法名只能有一侧实现。同名 = 所有权不明确，直接断链。
+        // Hard rule: a method name belongs to exactly one side. A duplicate means ambiguous ownership, so fail the link.
         if let Some(dup) = mine.iter().find(|m| peer.iter().any(|e| e.name == m.name)) {
             self.shutdown(&format!(
                 "duplicate method: {} implemented on both sides",
@@ -407,13 +407,13 @@ impl Peer {
         eprintln!("[{}] method table negotiated: {} → {:?}", self.name, self.method_table().len(), self.method_table());
     }
 
-    // ---------------- 发 ----------------
-    /// 发送正则帧（已含 len 前缀）
+    // ---------------- send ----------------
+    /// Send a regular frame (length prefix already included)
     async fn send_frame(&self, frame: Vec<u8>) -> bool {
         self.tx.send(frame).await.is_ok()
     }
 
-    /// 请求 / 通知：参数编码成 (types, 8B 值区, 待外置字节)，占槽后回填 slot+len
+    /// Request / notification: encode args into (types, 8-byte area, out-of-band bytes), reserve slots, then patch slot+len
     async fn send_call(
         &self,
         kind: u8,
@@ -425,7 +425,7 @@ impl Peer {
         let mut e = encode_args(params, extra)?;
         if !e.blobs.is_empty() {
             let shm = self.shm.as_ref().ok_or_else(|| {
-                RpcErr::msg("字符串/字节需要共享内存：设置 RPC_SHM")
+                RpcErr::msg("strings/bytes require shared memory: set RPC_SHM")
             })?;
             let descs = self.alloc_slots(&e.blobs, true).await.ok_or_else(|| {
                 eprintln!(
@@ -458,7 +458,7 @@ impl Peer {
         }
     }
 
-    /// 响应：字符串走 RS、其它走 RJ（JSON 文本）、错误内联
+    /// Response: strings use RS, everything else uses RJ (JSON text), errors are inlined
     async fn send_res(&self, id: u32, r: Result<Out, RpcErr>) -> bool {
         let (rkind, blob, msg) = match r {
             Err(e) => (wire::RT_ERR, None, e.message.into_bytes()),
@@ -476,7 +476,7 @@ impl Peer {
             return self.send_frame(wire::build_res(id, rkind, 0, 0, &msg)).await;
         };
         if self.shm.is_none() {
-            let m = "字符串/字节响应需要共享内存";
+            let m = "string/byte responses require shared memory";
             return self
                 .send_frame(wire::build_res(id, wire::RT_ERR, 0, 0, m.as_bytes()))
                 .await;
@@ -491,7 +491,7 @@ impl Peer {
         self.send_frame(wire::build_res(id, rkind, slot, len, &msg)).await
     }
 
-    /// 全有或全无地占够槽位再写；等到超时返回 None（绝不回落内联）
+    /// Reserve all slots or none before writing; timing out returns None (never falls back to inline)
     async fn alloc_slots(&self, blobs: &[Vec<u8>], is_req: bool) -> Option<Vec<(u32, u32)>> {
         let shm = self.shm.as_ref()?;
         if blobs.is_empty() {
@@ -502,8 +502,8 @@ impl Peer {
                 return None;
             }
         }
-        // 每侧、每类配额：请求 / 响应各 ≤ count/2-1，总占用 ≤ count-2，
-        // 于是「请求打满仍可发响应」，嵌套调用不会互等。
+        // Per-side, per-class quota: requests and responses each <= count/2-1, total <= count-2,
+        // so a saturated request quota still leaves room to answer, and nested calls cannot deadlock.
         let quota = std::cmp::max(1, shm.slot_count() / 2 - 1);
         let need = blobs.len();
         let deadline = tokio::time::Instant::now() + self.slot_wait;
@@ -525,14 +525,14 @@ impl Peer {
                     return Some(descs);
                 }
                 let slots: Vec<u32> = descs.iter().map(|d| d.0).collect();
-                self.frees.push(&slots); // 拿不全就全部退回再等
+                self.frees.push(&slots); // not enough slots: give them all back and wait again
                 continue;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 return None;
             }
-            // 先登记等待者再复查条件，否则会丢唤醒
+            // Register the waiter before re-checking the condition, otherwise the wakeup is lost
             let fut = self.slot_notify.notified();
             tokio::pin!(fut);
             let now_ok = shm.free_count() >= need
@@ -586,7 +586,7 @@ impl Peer {
         self.call_mi_inner(mi, params, blobs, timeout, method).await
     }
 
-    /// 按方法序号直呼（测试「对端表里没有这个 mi」用；业务代码用 `call`）
+    /// Call by method index (for probing a missing peer `mi` in tests; business code uses `call`)
     pub async fn call_mi(&self, mi: u16, params: Value, timeout: Duration) -> Result<Out, RpcErr> {
         let label = format!("mi={mi}");
         self.call_mi_inner(mi, params, Vec::new(), timeout, &label)
@@ -601,7 +601,7 @@ impl Peer {
         timeout: Duration,
         label: &str,
     ) -> Result<Out, RpcErr> {
-        // id：父端奇数（1,3,5…）、子端偶数（2,4,6…）
+        // ids: parent odd (1,3,5...), child even (2,4,6...)
         let id = self.next_id.fetch_add(2, Ordering::Relaxed);
         let (otx, orx) = oneshot::channel();
         self.pending().insert(id as u64, otx);
@@ -619,7 +619,7 @@ impl Peer {
                 Err(RpcErr::msg("channel closed"))
             }
             Err(_) => {
-                self.pending().remove(&(id as u64)); // 迟到响应会被静默丢弃
+                self.pending().remove(&(id as u64)); // a late response is silently dropped
                 Err(RpcErr::msg(format!("timeout after {:?}: {label}", timeout)))
             }
         }
@@ -644,13 +644,13 @@ impl Peer {
             .is_ok()
     }
 
-    /// 每个帧处理完就把待归还槽位踢出去：不能等「下一条出向帧」，
-    /// 否则双方都在等槽位时归还帧永远发不出（对端 12 槽全占、本端 free=0 互等）。
+    /// Push pending acks after every processed frame: waiting for the next outgoing frame is not allowed,
+    /// otherwise two sides waiting on slots never emit the ack that frees them (all 12 peer slots held, zero local).
     fn kick_frees(&self) {
         self.frees.kick();
     }
 
-    /// 归还槽位。跑在读线程上，用 blocking_send：队列满了宁可等一下，也不能丢（丢了就是槽位永久泄漏）
+    /// Free slots. Runs on the reader thread and uses blocking_send: waiting beats dropping (a drop leaks the slot forever)
     fn free_slots_blocking(&self, slots: &[u32]) {
         if slots.is_empty() {
             return;
@@ -658,7 +658,7 @@ impl Peer {
         self.frees.push(slots);
     }
 
-    /// 读线程入口：一帧（已去掉 4 字节长度前缀）
+    /// Reader entry: one frame (4-byte length prefix already stripped)
     pub fn dispatch(self: &Arc<Self>, body: Vec<u8>) {
         let Some(h) = wire::parse_hdr(&body) else {
             self.shutdown("short frame");
@@ -679,7 +679,7 @@ impl Peer {
                         shm.release_tagged(*slot, "peer.ack");
                     }
                 }
-                // 对端归还槽位后必须唤醒本地等槽方，否则一直睡到超时
+                // Freeing a peer slot must wake local waiters, or they sleep until timeout
                 self.slot_notify.notify_waiters();
             }
             wire::KIND_RES => {
@@ -754,7 +754,7 @@ impl Peer {
         }
     }
 
-    /// 定长头 + 定长值区 → 参数数组。字节参数只留 {"blob":[slot,len]} 视图，并在 deferred 记账。
+    /// Fixed header + value area -> argument array. Byte args become {"blob":[slot,len]} views recorded in deferred.
     fn decode_args(
         &self,
         h: &wire::Hdr,
@@ -785,16 +785,16 @@ impl Peer {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|e| RpcErr::msg(format!("s not utf-8: {e}")))?
                         .to_owned();
-                    self.free_slots_blocking(&[slot]); // 解码完立刻归还
+                    self.free_slots_blocking(&[slot]); // return it as soon as decoding is done
                     out.push(Value::String(text));
                 }
                 wire::AT_Y => {
                     out.push(json!({ "blob": [slot, len] }));
-                    deferred.push(slot); // handler 返回后归还
+                    deferred.push(slot); // returned after the handler finishes
                 }
                 wire::AT_N => {
-                    // JS 侧只有 number：整数值还原成 i64，否则保持 f64。
-                    // 否则 handler 里 `as_i64()` 会因 3.0 判成浮点而报 bad params。
+                    // JS has only numbers: restore integral values as i64, keep the rest as f64.
+                    // Otherwise `as_i64()` sees 3.0 as a float and rejects it with bad params.
                     let bits = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
                     let f = f64::from_bits(bits);
                     let n = if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15
@@ -824,7 +824,7 @@ impl Peer {
 
     fn on_response(&self, id: u64, r: &wire::Res) {
         let Some(tx) = self.pending().remove(&id) else {
-            // 超时后迟到的响应：槽位在对端 region，必须发 ACK 还给它
+            // Response arriving after a timeout: its slots live in the peer region, so ACK them back
             if r.slot != 0 {
                 self.free_slots_blocking(&[r.slot]);
                 self.kick_frees();
@@ -855,11 +855,11 @@ impl Peer {
             wire::RT_J => serde_json::from_slice::<Value>(view)
                 .map(Out::Val)
                 .map_err(|e| RpcErr::msg(format!("res not json: {e}"))),
-            // 裸字节回程：跨 region 拷一次，大小由槽位上限约束（无额外阈值）
+            // Raw byte response: one copy across regions; size is bounded by the slot limit (no extra threshold)
             wire::RT_B => Ok(Out::Bytes(view.to_vec())),
             other => Err(RpcErr::msg(format!("unknown rkind {other}"))),
         };
-        self.free_slots_blocking(&[r.slot]); // 对端 region 的槽：ACK 归还
+        self.free_slots_blocking(&[r.slot]); // peer-region slot: reclaim via ACK
         self.kick_frees();
         let _ = tx.send(out);
     }
@@ -881,7 +881,7 @@ impl Peer {
             Some(h) => h(params, self.clone()).await,
             None => Err(RpcErr::method_not_found(&method)),
         };
-        self.free_slots_blocking(&deferred); // handler 已返回，y 参数视图不再被引用
+        self.free_slots_blocking(&deferred); // handler returned, byte views are no longer referenced
         let _ = self.send_res(id, result).await;
     }
 
@@ -898,13 +898,13 @@ impl Peer {
         self.free_slots_blocking(&deferred);
     }
 
-    /// 通道关闭时唤醒所有未决调用
-    /// 之后的 `fatal:` 日志全部静音（正常销毁路径用）
+    /// Wake every pending call when the channel closes
+    /// Silence further `fatal:` logs (used on the normal teardown path)
     pub fn silence(&self) {
         self.silent.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// 静默关闭（正常销毁路径用，不打 `fatal:` 日志）
+    /// Close quietly (normal teardown: no `fatal:` log)
     pub fn shutdown_quiet(&self, reason: &str) {
         let _ = reason;
         self.fail_all(RpcErr::msg("channel closed"));
@@ -917,7 +917,7 @@ impl Peer {
         self.fail_all(RpcErr::msg(reason.to_string()));
     }
 
-    /// 调整长字符串外置阈值（0 = 关闭外置）
+    /// Adjust the out-of-band threshold for long strings (0 disables it)
     pub fn pending_len(&self) -> usize {
         self.pending().len()
     }
@@ -928,7 +928,7 @@ impl Peer {
         }
     }
 
-    /// 临界区只有 map 操作，绝不在持锁期间 await
+    /// The critical section only touches maps and never awaits while holding the lock
     fn pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Out, RpcErr>>>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }

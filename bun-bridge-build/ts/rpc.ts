@@ -1,13 +1,13 @@
-// 双向 RPC 端点：同一侧既能「发请求」也能「被请求」。协议层不认识任何具体方法名。
-// v6 约定：
-//   · 启动时双方各发一帧 HI（名字 + 参数签名 + 返回签名），取并集按名字字典序编号 → mi。
-//   · 之后线上只传 mi；业务只写方法名，查表在端点内部完成。
-//   · 注册用 register(name, params, ret, fn)，调用用 call(name, p)。
-//   · 参数恒为「位置化数组」，元素只有标量；字符串 / 字节一律外置到共享内存，
-//     数组里对应位置放的是描述符下标，类型由掩码 t 标出（s=字符串 y=字节 n=数字 b=布尔 z=null）。
-//   · 参数含结构值（对象/数组）时整条内联、不带掩码，p 回到真值数组。
-//   · 响应恒为 1 个 blob：{"i":k,"rs":0} / {"i":k,"rj":0} / {"i":k,"rb":0}，返回值不进信封。
-//   · 槽位归还用裸 ack 帧 {"f":[..]} 立刻发；空闲时也可捎带在下一条出向帧的 f 里。
+// Bidirectional RPC endpoint: one side both issues and serves requests. The protocol layer knows no method names.
+// v6 conventions:
+//   - At startup both sides send one HI frame (name + param sig + return sig); the union is numbered by name -> mi.
+//   - The wire then carries only mi; user code writes names and the endpoint resolves the table.
+//   - Register with register(name, params, ret, fn); call with call(name, p).
+//   - Arguments are always a positional array of scalars; strings and bytes always live in shared memory,
+//     so the array holds descriptor indices and the mask t marks types (s=string y=bytes n=number b=bool z=null).
+//   - If any argument is structured (object/array) the frame is fully inline with no mask, and p holds real values.
+//   - A response is always one blob: {"i":k,"rs":0} / {"i":k,"rj":0} / {"i":k,"rb":0}; the value never enters an envelope.
+//   - Slot frees go out at once as a bare ack frame {"f":[..]}; when idle they can also ride on the next outgoing frame.
 import {
   AT,
   HEAD,
@@ -27,13 +27,13 @@ import {
 import type { ShmArena } from "./shm";
 import { buildIndex } from "./methods";
 
-/** 显式标记「这段是要走零拷贝的裸字节」 */
+/** Marks bytes that must travel as zero-copy raw bytes */
 export class RawBytes {
   constructor(public bytes: Uint8Array) {}
 }
 export const raw = (b: Uint8Array) => new RawBytes(b);
 
-/** 帧长上限（只作防御；正常帧 < 200 B）。原来放在 protocol.ts，v6 起只剩这一个用途 */
+/** Frame length cap (defensive only; normal frames are < 200 B). Moved out of protocol.ts in v6 */
 export const MAX_FRAME = 64 << 20;
 
 const enc2 = new TextEncoder();
@@ -43,13 +43,13 @@ export type Handler = (params: any, ctx: RpcEndpoint) => unknown | Promise<unkno
 export type Handlers = Record<string, Handler>;
 
 export interface Sink {
-  /** Bun 的 FileSink.write 可能返回 Promise：await 它才有背压 */
+  /** Bun's FileSink.write may return a Promise; awaiting it is what provides backpressure */
   write(b: Uint8Array): number | Promise<number> | void;
-  /** 只有带用户态缓冲的 sink 需要（如 proc.stdin）；Bun.stdout 没有 flush */
+  /** Only sinks with user-side buffering need this (e.g. proc.stdin); Bun.stdout has no flush */
   flush?(): number | Promise<number>;
 }
 
-/** 错误只有 message：线上 ERR 帧也只带文本，没有错误码 */
+/** Errors carry a message only: the ERR frame on the wire has text and no code */
 export class RpcError extends Error {
   constructor(message: string) {
     super(message);
@@ -63,11 +63,11 @@ export interface RpcOptions {
   name?: string;
   defaultTimeoutMs?: number;
   shm?: ShmArena | null;
-  /** id 起点：父端 1（奇数）、子端 2（偶数），之后各自 +2 —— 看 id 就知道谁发起的 */
+  /** ID origin: parent 1 (odd), child 2 (even), each +2 afterwards, so an id reveals its origin */
   idStart?: number;
-  /** 槽位满时发送方最多等多久（毫秒），超时才报错 */
+  /** How long a sender may wait (ms) when slots are exhausted before failing */
   slotWaitMs?: number;
-  /** 请求侧给响应预留的槽位数（默认 2） */
+  /** Slots reserved on the request side for responses (default 2) */
   slotReserve?: number;
 }
 
@@ -81,25 +81,25 @@ export class RpcEndpoint {
   private draining = false;
   private closed = false;
   private inflight = 0;
-  /** 已发出、尚未拿到响应的请求数：每个在途请求预留 1 个响应槽位 */
+  /** Requests sent but not yet answered: each in-flight request reserves one response slot */
   private outInflight = 0;
   private local = new Map<string, Handler>();
   private sigs = new Map<string, SigEntry>();
-  /** 并集方法表：下标即 mi（HI 交换后才有内容） */
+  /** Union method table: index equals mi (populated after the HI exchange) */
   private table: string[] = [];
   private idx = new Map<string, number>();
   private ready = false;
   private readyWaiters: Array<(ok: boolean) => void> = [];
   private shm: ShmArena | null;
-  /** 待归还的槽位：捎带在下一条出向帧的 f 字段 */
+  /** Slots awaiting return: piggybacked in the f field of the next outgoing frame */
   private frees: number[] = [];
-  /** 归还帧踢一脚的去重标记 */
+  /** Dedup flag for kicking an ack frame out */
   private freeKick = false;
-  /** 正在处理的帧里「handler 期间必须保持有效」的槽位，handler 结束后归还 */
+  /** Slots of the frame being handled that must stay valid during the handler; freed once it returns */
   private frameSlots: number[] = [];
-  /** 等槽位的发送方（按先来后到唤醒） */
+  /** Senders waiting for slots (woken in arrival order) */
   private slotWaiters: Array<(ok: boolean) => void> = [];
-  /** 因槽位不足而等待的次数（诊断用） */
+  /** Count of waits caused by slot exhaustion (diagnostics) */
   public slotWaits = 0;
 
   constructor(
@@ -110,35 +110,35 @@ export class RpcEndpoint {
     this.nextId = opts.idStart ?? 1;
   }
 
-  // ---------------- 方法表：注册 + 启动协商 ----------------
-  /** 注册一个方法。params/ret 只用于启动期与对端校验签名，运行期编码是自描述的 */
+  // ---------------- method table: registration + startup negotiation ----------------
+  /** Register a method. params/ret serve only startup signature checks; runtime encoding is self-describing */
   register(name: string, params: string, ret: string, fn: Handler) {
     this.local.set(name, fn);
     this.sigs.set(name, { name, params, ret });
   }
 
-  /** 本端声明的方法表（HI 帧的内容） */
+  /** Locally declared method table (the HI frame payload) */
   get localTable(): SigEntry[] {
     return [...this.sigs.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
   }
 
-  /** 协商完成后的并集方法表（下标即 mi） */
+  /** Union method table after negotiation (index equals mi) */
   get methodTable(): string[] {
     return this.table;
   }
 
-  /** 发 HI。父端 spawn 后、子端起读循环前各调一次 */
+  /** Send HI: once by the parent after spawn, once by the child before its read loop */
   start() {
     this.queue.push(encHi(this.localTable));
     void this.drain();
   }
 
-  /** 等协商完成（父端启动后可显式等一次，确认表已就位） */
+  /** Wait for negotiation (the parent may await once after startup to confirm the table) */
   async waitReady(timeoutMs?: number): Promise<void> {
     return this.awaitReady(timeoutMs ?? this.opts.defaultTimeoutMs ?? 20_000);
   }
 
-  /** 等协商完成（业务调用前必须过这一关） */
+  /** Wait for negotiation (every business call passes through here) */
   private awaitReady(timeoutMs: number): Promise<void> {
     if (this.ready) return Promise.resolve();
     if (this.closed) return Promise.reject(new RpcError("channel closed"));
@@ -151,10 +151,10 @@ export class RpcEndpoint {
     });
   }
 
-  /** 收到对端方法表：并集编号 + 签名校验 */
+  /** Peer method table received: build the union and verify signatures */
   private onHi(peer: SigEntry[]) {
     const mine = this.localTable;
-    // 铁律：一个方法名只能有一侧实现。同名 = 所有权不明确，直接断链，不做任何"取一侧"的兜底。
+    // Hard rule: a name belongs to exactly one side. A duplicate means ambiguous ownership, so fail instead of picking one.
     const dup = mine.find((m) => peer.some((e) => e.name === m.name));
     if (dup) {
       this.close(new RpcError(`duplicate method: ${dup.name} implemented on both sides`));
@@ -169,7 +169,7 @@ export class RpcEndpoint {
     this.readyWaiters = [];
   }
 
-  /** 读循环。必须独立跑，且永远不 await 业务 handler */
+  /** Read loop. It must run on its own and never await a business handler */
   async run(stream: ReadableStream<Uint8Array>) {
     const decode = makeDecoder((body) => this.onFrame(body));
     const reader = stream.getReader();
@@ -186,10 +186,10 @@ export class RpcEndpoint {
     this.close(new RpcError("channel closed (peer EOF)"));
   }
 
-  // ---------------- 收 ----------------
+  // ---------------- receive ----------------
   /**
-   * 一帧到达。定长头 + 定长值区，全部指针偏移，没有 JSON 解析。
-   * 请求/通知：vals 在前（8×nargs），types 在后（nargs）
+   * A frame arrived. Fixed header + fixed value area, all pointer offsets, no JSON parsing.
+   * Request/notification: vals first (8*nargs), then types (nargs)
    */
   private onFrame(body: Uint8Array) {
     const h = readHdr(body);
@@ -220,8 +220,8 @@ export class RpcEndpoint {
     const types = body.subarray(typesOff, typesOff + n);
     const dv = new DataView(body.buffer, body.byteOffset);
     const p: any[] = new Array(n);
-    const deferred: number[] = []; // 字节参数：handler 返回后归还
-    const immediate: number[] = []; // 字符串参数：解码完即可归还
+    const deferred: number[] = []; // byte args: freed after the handler returns
+    const immediate: number[] = []; // string args: freed as soon as decoding finishes
     for (let i = 0; i < n; i++) {
       const off = valsOff + 8 * i;
       switch (types[i]) {
@@ -245,7 +245,7 @@ export class RpcEndpoint {
             this.close(new RpcError("bad bytes slot"));
             return;
           }
-          p[i] = view; // 零拷贝视图，handler 期间有效
+          p[i] = view; // zero-copy view, valid for the duration of the handler
           deferred.push(slot);
           break;
         }
@@ -268,7 +268,7 @@ export class RpcEndpoint {
       this.kickFrees();
     }
     if (h.kind === KIND.REQ) {
-      void this.onRequest({ i: h.id, mi: h.mi, p }, deferred); // 不 await，否则嵌套调用死锁
+      void this.onRequest({ i: h.id, mi: h.mi, p }, deferred); // not awaited, or nested calls deadlock
       return;
     }
     this.onNotify({ mi: h.mi, p }, deferred);
@@ -277,7 +277,7 @@ export class RpcEndpoint {
   private onResponse(id: number, r: ReturnType<typeof readRes>) {
     const p = this.pending.get(id);
     if (!p) {
-      // 超时后迟到的响应：槽位是对端 region 的，必须发 ACK 还给它
+      // Response arriving after a timeout: its slots live in the peer region, so ACK them back
       if (r.slot) {
         this.frees.push(r.slot);
         this.kickFrees();
@@ -313,7 +313,7 @@ export class RpcEndpoint {
     } else {
       v = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
     }
-    this.frees.push(r.slot); // 对端 region 的槽：ACK 归还
+    this.frees.push(r.slot); // peer-region slot: reclaim via ACK
     this.kickFrees();
     p.res(v);
   }
@@ -328,7 +328,7 @@ export class RpcEndpoint {
     this.inflight++;
     try {
       let r: any = h(msg.p ?? [], this);
-      // 同步 handler 直接拿到值：不额外插一次 microtask
+      // A sync handler yields the value directly, with no extra microtask
       if (r && typeof r.then === "function") r = await r;
       await this.emit({ i: msg.i, r: r === undefined ? null : r });
     } catch (e: any) {
@@ -336,8 +336,8 @@ export class RpcEndpoint {
     } finally {
       this.inflight--;
       if (deferred.length) {
-        this.frees.push(...deferred); // handler 已返回，视图不再被引用
-        this.kickFrees(); // 响应帧已经发出，本端可能再无出向帧：必须自己踢一帧 ACK
+        this.frees.push(...deferred); // handler returned, the views are no longer referenced
+        this.kickFrees(); // the response is out and no further frame may follow, so push the ACK ourselves
       }
     }
   }
@@ -357,20 +357,20 @@ export class RpcEndpoint {
       });
   }
 
-  // ---------------- 发 ----------------
+  // ---------------- send ----------------
   async call<T = any>(method: string, params: any[] = [], timeoutMs?: number): Promise<T> {
     await this.awaitReady(this.opts.defaultTimeoutMs ?? 20_000);
-    // 协商表里没有的名字根本没法上线：本地直接拒，语义与对端返回一致
+    // A name missing from the negotiated table cannot go on the wire: reject locally, matching the peer's behavior
     const mi = this.idx.get(method);
     if (mi === undefined) throw new RpcError(`method not in table: ${method}`);
     return this.callMi<T>(mi, params, timeoutMs, method);
   }
 
-  /** 按方法序号直呼（测试「对端表里没有这个 mi」用；业务代码别直接调） */
+  /** Call by method index (for probing a missing peer mi in tests; business code should not call this) */
   callMi<T = any>(mi: number, params: any[] = [], timeoutMs?: number, label?: string): Promise<T> {
     const tag = label ?? `mi=${mi}`;
     if (this.closed) return Promise.reject(new RpcError("channel closed"));
-    // 单个外置块超过槽容量：不试内联（会撑爆 64 MiB 帧），直接报错
+    // A single out-of-band block exceeds a slot: do not fall back to inline (it would blow the 64 MiB frame), fail
     const cap = this.shm ? this.shm.slotSize : MAX_FRAME;
     for (const v of Array.isArray(params) ? params : []) {
       const n = typeof v === "string" ? v.length : v instanceof RawBytes ? v.bytes.length : 0;
@@ -404,7 +404,7 @@ export class RpcEndpoint {
   notify(method: string, params: any[] = []) {
     if (this.closed) return;
     if (!this.ready) {
-      // 协商没完成就发通知：等一拍再发，不丢
+      // Notifying before negotiation finishes: wait one turn instead of dropping it
       void this.awaitReady(this.opts.defaultTimeoutMs ?? 20_000).then(() => this.notify(method, params));
       return;
     }
@@ -413,9 +413,9 @@ export class RpcEndpoint {
     void this.emit({ mi, p: params }).catch(() => {});
   }
 
-  // ---------------- 槽位调度 ----------------
+  // ---------------- slot scheduling ----------------
 
-  /** 单侧单类配额：请求 / 响应各自 ≤ count/2-1 → 本端总占用 ≤ count-2，对端永远还剩 2 个空槽 */
+  /** Per-side per-class quota: requests and responses each <= count/2-1, so a side holds <= count-2 and 2 slots always remain */
   private quota(): number {
     return Math.max(1, (this.shm!.count >> 1) - 1);
   }
@@ -425,7 +425,7 @@ export class RpcEndpoint {
     return shm.freeCount >= need && this.quota() - shm.heldCount(cls) >= need;
   }
 
-  /** 还槽：立刻单发一帧 ACK。不能只等下一条出向帧——双方都在等槽时根本没有下一条 */
+  /** Return slots: emit one ACK frame immediately. Waiting for the next outgoing frame fails when both sides wait */
   private flushFrees() {
     if (!this.frees.length || this.closed) return;
     const f = this.frees.splice(0, this.frees.length);
@@ -433,7 +433,7 @@ export class RpcEndpoint {
     void this.drain();
   }
 
-  /** 归还了槽位但本端再无出向帧时的兜底：踢一帧 ACK 出去（setTimeout 0 + 去重） */
+  /** Fallback when slots were freed but no outgoing frame follows: kick an ACK out (setTimeout 0 + dedup) */
   private kickFrees() {
     if (this.freeKick || !this.frees.length || this.closed) return;
     this.freeKick = true;
@@ -445,7 +445,7 @@ export class RpcEndpoint {
     }, 0);
   }
 
-  /** 先登记等待者、再复查条件：否则"检查空闲"与"登记"之间的一次释放会丢掉唤醒 */
+  /** Register the waiter before re-checking the condition, or a release between check and register loses the wakeup */
   private waitSlot(ms: number, check: () => boolean): Promise<boolean> {
     return new Promise((resolve) => {
       let done = false;
@@ -468,8 +468,8 @@ export class RpcEndpoint {
     if (w) w(true);
   }
 
-  /** 全有或全无地占够槽位再写；等到超时返回 null（绝不回落内联） */
-  /** 每个待外置项占的字节数：字符串按 UTF-8 计（不先 encode，省一次大块分配） */
+  /** Reserve all slots or none before writing; timing out returns null (never falls back to inline) */
+  /** Bytes each out-of-band item needs: strings counted as UTF-8 (no pre-encode, saving a large allocation) */
   private static byteLen(b: Uint8Array | string): number {
     return typeof b === "string" ? Buffer.byteLength(b, "utf8") : b.length;
   }
@@ -489,12 +489,12 @@ export class RpcEndpoint {
     const need = blobs.length;
     const deadline = Date.now() + (this.opts.slotWaitMs ?? 30_000);
     for (;;) {
-      this.flushFrees(); // 先把欠对端的槽还回去，否则双方互等
+      this.flushFrees(); // return owed slots first, or the two sides wait on each other
       if (this.canAlloc(cls, need)) {
         const descs: Array<[number, number]> = [];
         for (const b of blobs) {
           if (typeof b === "string") {
-            // 字符串：占槽后 encodeInto 直写共享内存（零中间大块）
+            // Strings: encodeInto writes straight into shared memory after reservation (no intermediate buffer)
             const n = RpcEndpoint.byteLen(b);
             const slot = shm.alloc(n, cls);
             if (slot === null) break;
@@ -507,7 +507,7 @@ export class RpcEndpoint {
           }
         }
         if (descs.length === need) return descs;
-        for (const [slot] of descs) shm.release(slot); // 拿不全就全部退回再等
+        for (const [slot] of descs) shm.release(slot); // not enough slots: give them all back and wait again
         this.wakeOne();
         continue;
       }
@@ -519,7 +519,7 @@ export class RpcEndpoint {
     }
   }
 
-  /** 参数 → (types, 8B 值区, 待外置字节)。值区里 s/y 位先留空，占槽后回填 slot+len。 */
+  /** Args -> (types, 8-byte value area, out-of-band bytes). s/y slots stay empty until reservation patches slot+len. */
   private encParams(p: any[]): {
     types: Uint8Array;
     vals: Uint8Array;
@@ -534,7 +534,7 @@ export class RpcEndpoint {
       const v = p[i];
       if (typeof v === "string") {
         types[i] = AT.S;
-        blobs.push(v); // 字符串原样交给分配器，encodeInto 直写 shm
+        blobs.push(v); // hand the string to the allocator as-is; encodeInto writes into shm
       } else if (v instanceof RawBytes) {
         types[i] = AT.Y;
         blobs.push(v.bytes);
@@ -547,7 +547,7 @@ export class RpcEndpoint {
       } else if (v === null || v === undefined) {
         types[i] = AT.Z;
       } else {
-        throw new RpcError(`bad params: arg ${i}: 结构值不支持，先 JSON.stringify 再按字符串传`);
+        throw new RpcError(`bad params: arg ${i}: structured values are unsupported; JSON.stringify it and pass a string`);
       }
     }
     return { types, vals, blobs };
@@ -558,15 +558,15 @@ export class RpcEndpoint {
     void this.drain();
   }
 
-  /** 统一出口：请求/通知/响应都从这里出去，保证槽位与帧一一对应 */
+  /** Single exit: requests, notifications and responses all leave here, keeping slots and frames in step */
   private async emit(msg: any) {
     if (this.closed) return;
 
-    // ---- 请求 / 通知 ----
+    // ---- request / notification ----
     if (msg.p !== undefined) {
       const { types, vals, blobs } = this.encParams(msg.p);
       if (blobs.length) {
-        if (!this.shm) throw new RpcError("字符串/字节需要共享内存：设置 RPC_SHM");
+        if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
         const descs = await this.allocSlots(blobs, "req");
         if (!descs) throw new RpcError("shm slots exhausted: sender waited too long");
         const dv = new DataView(vals.buffer);
@@ -585,7 +585,7 @@ export class RpcEndpoint {
       return;
     }
 
-    // ---- 响应 ----
+    // ---- response ----
     const rv = msg.r;
     let rkind: number = RT.NONE;
     let blob: Uint8Array | string | null = null;
@@ -602,7 +602,7 @@ export class RpcEndpoint {
     let slot = 0;
     let len = 0;
     if (blob) {
-      if (!this.shm) throw new RpcError("字符串/字节需要共享内存：设置 RPC_SHM");
+      if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
       const descs = await this.allocSlots([blob], "resp");
       if (!descs) throw new RpcError("shm slots exhausted: sender waited too long");
       [slot, len] = descs[0];
@@ -611,7 +611,7 @@ export class RpcEndpoint {
     void this.drain();
   }
 
-  /** 单写者 + 合批：把队列里堆积的帧拼成一次 write，减少 syscall */
+  /** Single writer + batching: coalesce queued frames into one write to cut syscalls */
   private async drain() {
     if (this.draining) return;
     this.draining = true;
@@ -628,7 +628,7 @@ export class RpcEndpoint {
           o += b.length;
         }
         const w = this.sink.write(out);
-        if (isThenable(w)) await w; // Bun FileSink 返回 Promise
+        if (isThenable(w)) await w; // Bun's FileSink returns a Promise
         const f = this.sink.flush?.();
         if (isThenable(f)) await f;
       }

@@ -1,9 +1,9 @@
-//! 极简 TS 导出函数扫描器。
+//! Minimal TS export scanner.
 //!
-//! 只做一件事：从 `export function` / `export const` 里抠出「名字 + 参数类型 + 返回类型」。
-//! 不做完整语法分析——协议只认 5 种标量，超出就报错，不猜。
+//! It does one thing: pull name + param types + return type out of `export function` / `export const`.
+//! No full parsing: the protocol accepts five scalar kinds and rejects anything else instead of guessing.
 //!
-//! 支持的写法：
+//! Supported forms:
 //! ```ts
 //! export function add(a: number, b: number): number { ... }
 //! export async function upper(s: string): Promise<string> { ... }
@@ -15,19 +15,19 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSig {
-    /// 线上方法名（默认 `<相对路径点分>.<原名>`，由 `Build` 组装）
+    /// Wire method name (default `<dotted path>.<orig>`, assembled by `Build`)
     pub name: String,
-    /// 源码里的导出函数名（codegen 调 `m0.<orig>` 用）
+    /// Exported name in the source (codegen calls `m0.<orig>`)
     pub orig: String,
-    /// 来源文件（构建期报错定位用，扫描时为空）
+    /// Source file for build-time diagnostics; empty while scanning
     pub name_src: String,
-    /// 每字符一个参数类型：`s` 字符串 / `y` 字节 / `n` 数字 / `b` 布尔 / `z` null
+    /// One char per parameter: `s` string / `y` bytes / `n` number / `b` bool / `z` null
     pub params: String,
-    /// 返回类型：`s` / `j` / `b` / `v`
+    /// Return kind: `s` / `j` / `b` / `v`
     pub ret: String,
-    /// `y` 出现在返回位时，生成侧要包一层 `RawBytes`
+    /// A `y` return means codegen wraps it in `RawBytes`
     pub ret_bytes: bool,
-    /// 目标函数是 async（或返回注解是 `Promise<T>`）：wrapper 需要 await
+    /// The target is async (or annotated `Promise<T>`), so the wrapper must await
     pub is_async: bool,
     pub line: usize,
 }
@@ -47,7 +47,7 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-/// 扫描一个文件里所有可桥接的导出函数。
+/// Scan every bridgeable export in one file.
 pub fn scan_file(path: &std::path::Path) -> Result<Vec<FnSig>, ScanError> {
     let src = std::fs::read_to_string(path).map_err(|e| ScanError {
         file: path.display().to_string(),
@@ -57,7 +57,7 @@ pub fn scan_file(path: &std::path::Path) -> Result<Vec<FnSig>, ScanError> {
     scan_source(&src, &path.display().to_string())
 }
 
-/// 扫描源码文本（`file` 只用于报错定位）。
+/// Scan source text (`file` is only used for diagnostics).
 pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
     let clean = strip_comments_and_strings(src);
     let bytes = clean.as_bytes();
@@ -74,7 +74,7 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
         }
         if starts_with_kw(&clean, j, "function") {
             j = skip_ws(bytes, j + 8);
-            // function* 生成器不支持
+            // function* generators are unsupported
             if bytes.get(j) == Some(&b'*') {
                 return Err(err(file, line_of(src, j), "generator functions are not supported"));
             }
@@ -115,7 +115,7 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
             };
             j = skip_ws(bytes, after);
             if bytes.get(j) != Some(&b'=') {
-                continue; // 常量值，不是函数
+                continue; // a constant, not a function
             }
             j = skip_ws(bytes, j + 1);
             let mut arrow_async = false;
@@ -124,7 +124,7 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
                 j = skip_ws(bytes, j + 5);
             }
             if bytes.get(j) != Some(&b'(') {
-                continue; // 对象/字面量
+                continue; // object or literal
             }
             let (params, after_params) = parse_params(&clean, j).map_err(|m| {
                 err(file, line_of(src, j), m)
@@ -216,7 +216,7 @@ fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
     Some((s[i..j].to_string(), j))
 }
 
-/// 从 `(` 开始配对，返回 (参数签名串, 右括号后一位)
+/// Match from `(`, returning (param signature, index right after the closing paren)
 fn parse_params(s: &str, open: usize) -> Result<(String, usize), String> {
     let b = s.as_bytes();
     let mut depth = 0i32;
@@ -284,7 +284,7 @@ fn split_top_level(s: &str) -> Vec<&str> {
     out
 }
 
-/// `)` 之后：`: Type`（到 `{` / `=>` 为止），没有注解返回空串
+/// After `)`: `: Type` up to `{` or `=>`; no annotation yields an empty string
 fn parse_ret_after_parens(s: &str, i: usize) -> (String, usize) {
     let b = s.as_bytes();
     let mut j = skip_ws(b, i);
@@ -330,8 +330,8 @@ fn map_param_type(t: &str) -> Option<char> {
     }
 }
 
-/// 返回 `(rkind 字符, 是否字节)`；空注解视为 `j`
-/// (协议返回码, 是否需要 RawBytes 包装, 是否返回 Promise)
+/// Returns (rkind char, is-bytes); an empty annotation counts as `j`
+/// (wire return kind, needs RawBytes wrapping, returns a Promise)
 fn map_ret(t: &str, _file: &str, _line: usize) -> Result<(String, bool, bool), String> {
     if t.trim().is_empty() {
         return Ok(("j".to_string(), false, false));
@@ -356,7 +356,7 @@ fn map_ret(t: &str, _file: &str, _line: usize) -> Result<(String, bool, bool), S
     Ok((code, bytes, was_promise))
 }
 
-/// 去空白、去 `readonly`、把 `A | B` 里的 null/undefined 消掉
+/// Trim whitespace, drop `readonly`, strip null/undefined out of `A | B`
 fn simplify(t: &str) -> String {
     let no_ws: String = t.chars().filter(|c| !c.is_whitespace()).collect();
     if no_ws.contains('|') {
@@ -371,7 +371,7 @@ fn simplify(t: &str) -> String {
     no_ws
 }
 
-/// 把注释、字符串、模板字符串内容替换成空格（保留换行与长度）
+/// Blank out comments, strings and template literals (keeping length and newlines)
 fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = vec![b' '; b.len()];

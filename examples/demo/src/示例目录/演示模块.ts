@@ -1,4 +1,4 @@
-// 验证用：中文目录名 + 中文文件名 + 中文导出函数名
+// Verification only: CJK directory name, file name and exported function names
 export function 求和(a: number, b: number): number {
   return a + b;
 }

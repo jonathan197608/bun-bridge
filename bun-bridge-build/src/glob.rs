@@ -1,22 +1,22 @@
-//! 极简 glob：只做构建期"把 `src/**/*.ts` 展开成文件列表"这一件事。
+//! Minimal glob: at build time it only expands `src/**/*.ts` into a file list.
 //!
-//! 支持：
-//! - `*`  段内任意字符（不含 `/`）
-//! - `?`  段内单个字符
-//! - `**` 跨任意层目录（含 0 层）
+//! Supports:
+//! - `*`  any run of characters inside one segment (never `/`)
+//! - `?`  a single character inside one segment
+//! - `**` any number of directory levels (including zero)
 //!
-//! 不支持 `[...]` 字符类与 `{a,b}` 花括号展开——需要时多写几条 pattern。
-//! 不跟随目录符号链接，避免自指死循环。
+//! Character classes `[...]` and brace expansion `{a,b}` are unsupported; write more patterns instead.
+//! Directory symlinks are not followed, which rules out self-referential loops.
 
 use std::path::{Path, PathBuf};
 
-/// 是否含通配符（含则按 glob 展开，否则当字面路径）
+/// Whether the pattern contains wildcards (glob when true, literal path otherwise)
 pub fn is_glob(p: &Path) -> bool {
     let s = p.to_string_lossy();
     s.contains('*') || s.contains('?')
 }
 
-/// 把 pattern 拆成段（统一 `/`，丢掉空段与 `.`）
+/// Split a pattern into segments (normalize `/`, drop empty and `.` segments)
 fn segs_of(p: &Path) -> Vec<String> {
     p.to_string_lossy()
         .replace('\\', "/")
@@ -26,7 +26,7 @@ fn segs_of(p: &Path) -> Vec<String> {
         .collect()
 }
 
-/// pattern 里第一个通配段之前的静态前缀目录（用于 `cargo:rerun-if-changed` 监听新增文件）
+/// Static directory before the first wildcard segment (watched with `cargo:rerun-if-changed` to catch new files)
 pub fn static_root(pattern: &Path) -> PathBuf {
     let abs = pattern.is_absolute();
     let mut out = PathBuf::new();
@@ -47,7 +47,7 @@ pub fn static_root(pattern: &Path) -> PathBuf {
     out
 }
 
-/// 段内匹配：`*` 任意串、`?` 单字符，按字节回溯（路径段基本是 ASCII + UTF-8，够用）
+/// Segment matching: `*` any run, `?` one char, byte-wise backtracking (segments are ASCII + UTF-8 in practice)
 fn seg_match(pat: &str, name: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let n: Vec<char> = name.chars().collect();
@@ -83,9 +83,9 @@ fn walk(base: &Path, segs: &[String], out: &mut Vec<PathBuf>) {
         return;
     }
     if segs[0] == "**" {
-        // 0 层
+        // zero levels
         walk(base, &segs[1..], out);
-        // ≥1 层：只往下钻目录
+        // one or more levels: only descend into directories
         let Ok(rd) = std::fs::read_dir(base) else {
             return;
         };
@@ -131,7 +131,7 @@ fn walk(base: &Path, segs: &[String], out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 展开 pattern（相对路径以 `root` 为基准），返回排序去重后的文件列表
+/// Expand a pattern (relative to `root`) into a sorted, deduplicated file list
 pub fn expand(pattern: &Path, root: &Path) -> Vec<PathBuf> {
     let segs = segs_of(pattern);
     if segs.is_empty() {
@@ -143,7 +143,7 @@ pub fn expand(pattern: &Path, root: &Path) -> Vec<PathBuf> {
         root.to_path_buf()
     };
     let mut out = Vec::new();
-    // walk 从 base 起拼，结果已带 root 前缀
+    // walk builds paths from base, so results already carry the root prefix
     walk(&base, &segs, &mut out);
     out.sort();
     out.dedup();

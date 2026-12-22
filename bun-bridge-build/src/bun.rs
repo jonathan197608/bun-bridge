@@ -1,4 +1,4 @@
-//! 找 bun、挑 target、跑 `bun compile`（本机 AOT / 交叉 --no-aot）。
+//! Locate bun, pick a target, run `bun compile` (AOT locally, `--no-aot` when cross-compiling).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,28 +15,28 @@ impl std::fmt::Display for BunError {
         match self {
             BunError::NotFound(b) => write!(
                 f,
-                "找不到 bun 可执行文件（`{b}`）——装 Bun 1.5+，或设 BUN_BRIDGE_BUN=/path/to/bun，\
-                 或设 BUN_BRIDGE_SKIP=1 跳过子端编译"
+                "cannot find the bun executable (`{b}`) - install Bun 1.5+, or set BUN_BRIDGE_BUN=/path/to/bun, \
+                 or set BUN_BRIDGE_SKIP=1 to skip building the child"
             ),
-            BunError::Failed(m) => write!(f, "bun build 失败：{m}"),
-            BunError::Spawn(e) => write!(f, "无法执行 bun：{e}"),
+            BunError::Failed(m) => write!(f, "bun build failed: {m}"),
+            BunError::Spawn(e) => write!(f, "cannot run bun: {e}"),
         }
     }
 }
 
 impl std::error::Error for BunError {}
 
-/// cargo triple → bun target 名。
+/// cargo triple -> bun target name.
 ///
 /// `x86_64-unknown-linux-gnu` → `bun-linux-x64`；`aarch64-apple-darwin` → `bun-darwin-arm64`；
-/// `x86_64-unknown-linux-musl` → `bun-linux-x64-musl`。不认识的返回 `None`。
+/// `x86_64-unknown-linux-musl` -> `bun-linux-x64-musl`. Unrecognized triples yield `None`.
 pub fn triple_to_bun(triple: &str) -> Option<String> {
     let segs: Vec<&str> = triple.split('-').collect();
     let arch = *segs.first()?;
     let a = match arch {
         "x86_64" | "amd64" => "x64",
         "aarch64" | "arm64" => "arm64",
-        _ => return None, // bun 没有 32 位产物
+        _ => return None, // bun ships no 32-bit artifacts
     };
     let os = segs
         .iter()
@@ -69,10 +69,10 @@ fn from_parts(os: &str, arch: &str) -> String {
     format!("bun-{o}-{a}")
 }
 
-/// 目标平台的 bun target。
+/// bun target of the build target.
 ///
-/// 顺序：`TARGET`（cargo 传给 build script 的 **实际编译目标**，`cargo build --target` 会改它）
-/// → `HOST`（跑编译的机器）→ 编译期常量。所以交叉编译时拿到的就是交叉目标，不是宿主。
+/// Order: cargo's `TARGET` (the **actual build target** handed to the build script; `cargo build --target` changes it)
+/// -> `HOST` (the machine running the build) -> a compile-time constant. Cross builds therefore see the cross target.
 pub fn default_target() -> String {
     for k in ["TARGET", "HOST"] {
         if let Ok(t) = std::env::var(k) {
@@ -84,7 +84,7 @@ pub fn default_target() -> String {
     from_parts(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// 跑构建的机器（`HOST`），用来判断能不能用 `--aot`
+/// Build machine (`HOST`), used to decide whether `--aot` is possible
 pub fn host_target() -> String {
     if let Ok(t) = std::env::var("HOST") {
         if let Some(b) = triple_to_bun(&t) {
@@ -94,7 +94,7 @@ pub fn host_target() -> String {
     from_parts(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// 把用户给的 target 归一：接受 bun 名（`bun-linux-x64`）或 cargo triple（`x86_64-unknown-linux-gnu`）
+/// Normalize a user target: accepts a bun name (`bun-linux-x64`) or a cargo triple (`x86_64-unknown-linux-gnu`)
 pub fn normalize_target(t: &str) -> String {
     if t.starts_with("bun-") {
         return t.to_string();
@@ -102,7 +102,7 @@ pub fn normalize_target(t: &str) -> String {
     triple_to_bun(t).unwrap_or_else(|| t.to_string())
 }
 
-/// 编译子端二进制，返回产物路径。
+/// Compile the child binary and return the artifact path.
 pub fn compile(
     bun_bin: &str,
     entry: &Path,
@@ -113,19 +113,19 @@ pub fn compile(
 ) -> Result<PathBuf, BunError> {
     let bin = out.join(if cfg!(windows) { "rpc-child.exe" } else { "rpc-child" });
     let mut cmd = Command::new(bun_bin);
-    // 统一走 `bun compile`（= `bun build --compile --aot` 的等价简写），
-    // 再用 --aot / --no-aot 显式表达意图，不依赖"省略即关闭"的隐式行为。
+    // Always go through `bun compile` (shorthand for `bun build --compile --aot`),
+    // then state intent explicitly with --aot / --no-aot instead of relying on an implicit default.
     cmd.arg("compile");
     if aot {
-        // 真原生：39.9 MB 量级，启动无 JIT。`--no-compile-function-source` 只在这里合法。
+        // True native: ~39.9 MB with no JIT at startup. `--no-compile-function-source` is only valid here.
         cmd.arg("--aot").arg("--no-compile-function-source");
     } else {
-        // 交叉构建：bun 不允许跨架构 AOT（`--aot can't cross-compile`），官网要求显式 --no-aot
+        // Cross build: bun rejects cross-arch AOT (`--aot can't cross-compile`), and the docs require an explicit --no-aot
         cmd.arg("--no-aot");
     }
     cmd.arg("--trim")
         .arg("--trim-locales=en")
-        // 纯静态 TS 不需要 eval / new Function
+        // Static TS needs neither eval nor new Function
         .arg("--disallow-code-generation-from-strings=strict")
         .arg("--target")
         .arg(target)
@@ -146,14 +146,14 @@ pub fn compile(
     }
     if !bin.exists() {
         return Err(BunError::Failed(format!(
-            "bun 退出码 0 但产物不存在：{}",
+            "bun exited 0 but produced no artifact: {}",
             bin.display()
         )));
     }
     Ok(bin)
 }
 
-/// bun 是否可用（用于给出友好报错）
+/// Whether bun is usable (for friendly errors)
 pub fn probe(bun_bin: &str) -> bool {
     Command::new(bun_bin)
         .arg("--version")
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(triple_to_bun("aarch64-apple-darwin").as_deref(), Some("bun-darwin-arm64"));
         assert_eq!(triple_to_bun("x86_64-apple-darwin").as_deref(), Some("bun-darwin-x64"));
         assert_eq!(triple_to_bun("x86_64-pc-windows-msvc").as_deref(), Some("bun-windows-x64"));
-        assert_eq!(triple_to_bun("i686-unknown-linux-gnu"), None); // bun 无 32 位
+        assert_eq!(triple_to_bun("i686-unknown-linux-gnu"), None); // bun has no 32-bit build
         assert_eq!(triple_to_bun("x86_64-unknown-freebsd"), None);
     }
 

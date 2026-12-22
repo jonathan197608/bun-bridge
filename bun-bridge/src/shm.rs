@@ -1,16 +1,16 @@
-//! 共享内存 arena：两侧各占一个 region，槽位固定，用文件映射共享。
+//! Shared-memory arena: each side owns one region of fixed slots, shared through a file mapping.
 //!
-//! 布局（全部小端）：
+//! Layout (all little-endian):
 //!   [0..4)   magic "RSHM"
 //!   [4..8)   version u32
 //!   [8..12)  slot_size u32
 //!   [12..16) slot_count u32
 //!   [16..24) region_a_off / region_a_len
 //!   [24..32) region_b_off / region_b_len
-//!   然后 region A、region B 各 slot_count 个 slot
+//!   then region A and region B, each with slot_count slots
 //!
-//! 关键约定：**每一侧只从自己的 region 分配，也只写自己的 region**，
-//! 所以分配是单线程的，不需要任何原子操作或跨进程锁。
+//! Key rule: **each side allocates only from its own region and writes only its own region**,
+//! so allocation is single-threaded and needs no atomics or cross-process locks.
 
 use std::cell::UnsafeCell;
 use std::fs::OpenOptions;
@@ -23,22 +23,22 @@ pub const VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 64;
 
 pub struct Shm {
-    /// 自己 region 可写、对端 region 只读；用 UnsafeCell 表达「写只发生在自己 region」
+    /// Own region is writable, peer region is read-only; `UnsafeCell` expresses that writes only touch the own region
     map: UnsafeCell<MmapMut>,
     slot_size: usize,
     slot_count: usize,
     own_off: usize,
     peer_off: usize,
     free: Mutex<Vec<u32>>,
-    /// 本端当前持有的槽位（每侧配额用）
-    /// 本端持有的槽位 → 类别（true = 请求，false = 响应）
+    /// Slots currently held by this side (per-side quota)
+    /// Held slot -> class (true = request, false = response)
     held: Mutex<std::collections::HashMap<u32, bool>>,
-    /// 幂等账本：在空闲表里的槽位集合（重复归还不入账）
+    /// Idempotency ledger: slots already in the free list (double frees do not count twice)
     free_set: Mutex<std::collections::HashSet<u32>>,
 }
 
-// 安全性：alloc_write 只写 own_off 开始的 region，view 只读 peer_off 开始的 region，
-// 两者不重叠；free 由 Mutex 保护。
+// Safety: alloc_write touches only the region at own_off, view reads only the region at peer_off;
+// they never overlap, and free is guarded by a Mutex.
 unsafe impl Send for Shm {}
 unsafe impl Sync for Shm {}
 
@@ -55,8 +55,8 @@ impl Shm {
         round_up(HEADER_LEN + 2 * slot_size * slot_count, 4096)
     }
 
-    /// 创建方：region A 归自己
-    /// 目标目录可用字节（拿不到返回 0）
+    /// Creator side: region A belongs to self
+    /// Free bytes on the target directory (0 when unavailable)
     fn avail_bytes(path: &str) -> u64 {
         let dir = std::path::Path::new(path)
             .parent()
@@ -77,7 +77,7 @@ impl Shm {
     }
 
     pub fn create(path: &str, slot_size: usize, mut slot_count: usize) -> std::io::Result<Shm> {
-        // tmpfs 写超容量会 SIGBUS；另外头部偏移是 u32。两条上限都要先收敛槽数。
+        // Writing past tmpfs capacity raises SIGBUS, and header offsets are u32. Both caps constrain the slot count up front.
         const LIMIT: usize = 0xffff_0000;
         if Self::file_len(slot_size, slot_count) > LIMIT {
             slot_count = ((LIMIT - HEADER_LEN) / (2 * slot_size)).max(1);
@@ -89,14 +89,14 @@ impl Shm {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     format!(
-                        "/dev/shm 空间不足：1 槽需 {} MiB，可用 {} MiB",
+                        "/dev/shm too small: one slot needs {} MiB, {} MiB available",
                         Self::file_len(slot_size, 1) / 1024 / 1024,
                         avail / 1024 / 1024
                     ),
                 ));
             }
             eprintln!(
-                "[shm] 可用 {} MiB：槽数 {} → {}",
+                "[shm] {} MiB available: slot count {} -> {}",
                 avail / 1024 / 1024,
                 slot_count,
                 fit
@@ -137,7 +137,7 @@ impl Shm {
         })
     }
 
-    /// 加入方：region B 归自己
+    /// Joiner side: region B belongs to self
     pub fn slot_size(&self) -> usize {
         self.slot_size
     }
@@ -173,13 +173,13 @@ impl Shm {
         })
     }
 
-    /// 拿一个槽位写字节；没有空槽 / 太大就返回 None，调用方退化为内联发送
-    /// 只占槽不写（等槽时可能重试，避免重复 memcpy）
+    /// Reserve a slot for bytes; returns None when none is free or the payload is too large, and the caller falls back to inline
+    /// Reserve without writing (helps retry loops avoid repeated memcpy)
     pub fn alloc(&self, len: usize) -> Option<u32> {
         self.alloc_cls(len, true)
     }
 
-    /// cls=true 记为请求，false 记为响应（两类分开计额）
+    /// cls=true counts as request, false as response (separate quotas)
     pub fn alloc_cls(&self, len: usize, cls: bool) -> Option<u32> {
         if len > self.slot_size {
             return None;
@@ -190,7 +190,7 @@ impl Shm {
         Some(slot)
     }
 
-    /// 本端持有的槽位数（cls: Some(true)=请求, Some(false)=响应, None=全部）
+    /// Slots held by this side (cls: Some(true)=requests, Some(false)=responses, None=all)
     pub fn held_count(&self, cls: Option<bool>) -> usize {
         let h = self.held.lock().unwrap_or_else(|e| e.into_inner());
         match cls {
@@ -199,7 +199,7 @@ impl Shm {
         }
     }
 
-    /// 把字节写进已占的槽
+    /// Copy bytes into an already reserved slot
     pub fn put(&self, slot: u32, bytes: &[u8]) {
         let off = self.own_off + slot as usize * self.slot_size;
         let map = unsafe { &mut *self.map.get() };
@@ -212,7 +212,7 @@ impl Shm {
         Some((slot, bytes.len() as u32))
     }
 
-    /// 回收对端用完的槽位（收到对端 ack 后调用）
+    /// Free slots the peer has finished with (called after its ack arrives)
     pub fn release(&self, slot: u32) {
         self.release_tagged(slot, "?")}
 
@@ -242,7 +242,7 @@ impl Shm {
             .push(slot);
     }
 
-    /// 看对端 region 里某个槽位
+    /// View one slot in the peer region
     pub fn view(&self, slot: u32, len: u32) -> Option<&[u8]> {
         if (slot as usize) >= self.slot_count || len as usize > self.slot_size {
             return None;

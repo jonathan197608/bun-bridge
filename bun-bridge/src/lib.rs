@@ -1,21 +1,21 @@
-//! bun-bridge —— Rust 主进程 ⇄ Bun 子进程的双向函数调用桥。
+//! bun-bridge — duplex function-call bridge between a Rust host process and a Bun child process.
 //!
-//! 形态固定：**Rust 是父进程（主端，1.2 MB 级），Bun 是子进程（`bun compile --aot` 原生二进制）**。
-//! 通道是 stdin/stdout 上的定长二进制帧；字符串 / 字节走 `/dev/shm` 零拷贝。
+//! The topology is fixed: **Rust is the parent (host, ~1.2 MB), Bun is the child (a native binary built by `bun compile --aot`)**.
+//! The channel is fixed-length binary frames over stdin/stdout; strings and bytes travel through `/dev/shm` with zero copy.
 //!
-//! 三行起步：
+//! Getting started, in three lines:
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! // 子端路径：BUN_BRIDGE_CHILD 环境变量，或主二进制同目录的 rpc-child。
-//! // 开发态最省事的是 build.rs 注入的 bun_bridge::child!()。
+//! // Child path: the BUN_BRIDGE_CHILD env var, or `rpc-child` next to the main binary.
+//! // In development the simplest option is `bun_bridge::child!()`, injected by build.rs.
 //! let bridge = bun_bridge::Bridge::start().await?;
 //! let n = bridge.call("add", serde_json::json!([1, 2])).await?.into_val();
 //! assert_eq!(n, serde_json::json!(3));
 //! # Ok(()) }
 //! ```
 //!
-//! 双向：父端也能被调用。
+//! Bidirectional: the parent can be called too.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -39,9 +39,9 @@ pub use bridge::{Bridge, BridgeConfig, BridgeError};
 pub use rpc::{blob_ref, Handler, Out, Peer, RpcErr};
 pub use wire::SigEntry;
 
-/// 编译期由 `bun-bridge-build` 注入的子端产物路径。
+/// Path of the child artifact, injected at compile time by `bun-bridge-build`.
 ///
-/// **必须在使用方 crate 里展开**（`cargo:rustc-env` 只作用于产生它的 crate）：
+/// **Must be expanded inside the consuming crate** (`cargo:rustc-env` only applies to the crate that emits it):
 ///
 /// ```ignore
 /// let bridge = bun_bridge::Bridge::start_at(bun_bridge::child!()).await?;
@@ -53,7 +53,7 @@ macro_rules! child {
     };
 }
 
-/// 把「入参元组 → 异步业务」包成 `Handler`，脏参数在边界变成 `bad params: …`。
+/// Wrap an `(args tuple) -> async body` function into a `Handler`; malformed args become `bad params: …` at the boundary.
 ///
 /// ```
 /// # use serde_json::Value;

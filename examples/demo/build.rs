@@ -1,5 +1,5 @@
 fn main() {
-    // glob：src 下任意层级的 .ts 都会被扫。相对路径以 CARGO_MANIFEST_DIR 为基准。
+    // glob: every .ts at any depth under src is scanned. Relative paths resolve against CARGO_MANIFEST_DIR.
     let art = bun_bridge_build::Build::new(["src/**/*.ts"])
         .run_and_emit()
         .expect("bun-bridge build failed");

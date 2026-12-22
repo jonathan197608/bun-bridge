@@ -1,17 +1,17 @@
-// 本端方法表：**只声明本端实现了什么**，两侧允许不同。
-// 启动时用 HI 帧交换（名字 + 参数签名 + 返回签名），双方各自取并集按名字字典序编号，
-// 之后线上只传下标 mi。协议层不认识任何具体方法名。
+// Local method table: **it only declares what this side implements**; the two sides may differ.
+// At startup both sides exchange it in one HI frame (name + param sig + return sig), then each takes the union
+// and numbers it lexicographically by name; the wire only carries the mi index.
 //
-// 签名只用于启动期一致性校验与文档：
-//   params 每个字符一个参数类型：s 字符串 / y 字节 / n 数字 / b 布尔 / z null（空串 = 无参）
-//   ret    s 字符串 / j JSON 值 / b 裸字节 / v 空（null）
+// Signatures are used only for startup consistency checks and documentation:
+//   params: one char per argument - s string / y bytes / n number / b bool / z null (empty = no args)
+//   ret:    s string / j JSON value / b raw bytes / v void (null)
 export interface SigEntry {
   name: string;
   params: string;
   ret: string;
 }
 
-/** 并集编号：两侧拿到同一组表就算出同一份 mi（名字限定 ASCII，JS 与 Rust 排序一致） */
+/** Union numbering: identical tables yield identical mi values (names are ASCII, so JS and Rust sort alike) */
 export function buildIndex(
   a: SigEntry[],
   b: SigEntry[],

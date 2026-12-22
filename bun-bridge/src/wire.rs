@@ -1,17 +1,17 @@
-//! 定长二进制协议（与 `wire.ts` 逐字节一致，全部小端）。
+//! Fixed-length binary protocol (byte-for-byte identical to `wire.ts`, all little-endian).
 //!
-//! 帧 = len(u32, 不含自身) + body；body 前 16 B 定长头：
+//! Frame = len(u32, excluding itself) + body; the body starts with a 16-byte fixed header:
 //!   0 kind   u8   1=REQ 2=RES 3=NOTI 4=ACK
-//!   1 nargs  u8   仅 REQ/NOTI
-//!   2 mi     u16  方法下标
-//!   4 id     u32  调用号（父奇子偶），ACK=0
-//!   8 rkind  u8   仅 RES：0=none 1=s 2=j 3=b 4=err
-//!   9..15 保留
+//!   1 nargs  u8   REQ/NOTI only
+//!   2 mi     u16  method index
+//!   4 id     u32  call id (parent odd, child even); ACK uses 0
+//!   8 rkind  u8   RES only: 0=none 1=s 2=j 3=b 4=err
+//!   9..15 reserved
 //!
-//! REQ/NOTI 体：vals[8×nargs] 紧接头部，types[nargs] 在帧尾
-//! RES    体：slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
-//! ACK    体：n u32 | slot u32 × n
-//! HI     体：count u16 | count × (nlen u16|name|plen u16|params|rlen u16|ret)
+//! REQ/NOTI body: vals[8*nargs] right after the header, types[nargs] at the end of the frame
+//! RES    body: slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
+//! ACK    body: n u32 | slot u32 * n
+//! HI     body: count u16 | count * (nlen u16|name|plen u16|params|rlen u16|ret)
 
 pub const KIND_REQ: u8 = 1;
 pub const KIND_RES: u8 = 2;
@@ -33,7 +33,7 @@ pub const AT_Z: u8 = 4;
 
 pub const HEAD: usize = 16;
 
-/// 错误消息上限（UTF-8 字节）：超了自动截断并按字符边界收尾，防止业务把大字符串塞进 message
+/// Error message cap (UTF-8 bytes); longer messages are truncated on a char boundary so a stray payload cannot bloat it
 pub const ERR_MSG_MAX: usize = 512;
 
 fn cut_msg(msg: &[u8]) -> Vec<u8> {
@@ -42,24 +42,24 @@ fn cut_msg(msg: &[u8]) -> Vec<u8> {
     }
     let mut cut = ERR_MSG_MAX - 3;
     while cut > 0 && (msg[cut] & 0xc0) == 0x80 {
-        cut -= 1; // 回退到 UTF-8 字符起点，绝不切出半个字符
+        cut -= 1; // back off to a UTF-8 char boundary; never split a character
     }
     let mut out = msg[..cut].to_vec();
     out.extend_from_slice("…".as_bytes());
     out
 }
 
-/// 本端方法表的一项：名字 + 参数签名 + 返回签名（签名只用于启动期一致性校验）
+/// One entry of the local method table: name + param sig + return sig (signatures only serve startup checks)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SigEntry {
     pub name: String,
-    /// 每个字符一个参数类型：s 字符串 / y 字节 / n 数字 / b 布尔 / z null；空串 = 无参
+    /// One char per argument: s string / y bytes / n number / b bool / z null; empty = no args
     pub params: String,
-    /// s 字符串 / j JSON 值 / b 裸字节 / v 空（null）
+    /// s string / j JSON value / b raw bytes / v void (null)
     pub ret: String,
 }
 
-/// HI：把本端方法表整个发过去（名字都很短，直接内联，不走 arena）
+/// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena)
 pub fn build_hi(entries: &[SigEntry]) -> Vec<u8> {
     let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&[0u8; HEAD]);
@@ -123,7 +123,7 @@ pub fn parse_hdr(body: &[u8]) -> Option<Hdr> {
     })
 }
 
-/// REQ / NOTI：vals 由调用方按 types 填好（数字 f64 位模式，描述符 slot+len）
+/// REQ / NOTI: the caller fills vals according to types (numbers as f64 bit patterns, descriptors as slot+len)
 pub fn build_call(kind: u8, mi: u16, id: u32, types: &[u8], vals: &[u8]) -> Vec<u8> {
     let n = types.len();
     let mut out = Vec::with_capacity(4 + HEAD + vals.len() + n);
@@ -163,7 +163,7 @@ pub fn build_ack(slots: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + HEAD + 4 + 4 * slots.len());
     out.extend_from_slice(&((HEAD + 4 + 4 * slots.len()) as u32).to_le_bytes());
     out.push(KIND_ACK);
-    out.extend_from_slice(&[0u8; 15]); // 头其余字段全 0，凑满 16 B
+    out.extend_from_slice(&[0u8; 15]); // zero the rest of the header to fill 16 B
     out.extend_from_slice(&(slots.len() as u32).to_le_bytes());
     for s in slots {
         out.extend_from_slice(&s.to_le_bytes());
@@ -223,12 +223,12 @@ mod tests {
         }
     }
 
-    /// 中文目录名/文件名会拼进方法名，UTF-8 下 3 字节/字。旧的长度字段是 u8，
-    /// 超过 255 字节会静默截断；这里锁住 >255 字节也能完整往返。
+    /// CJK directory and file names end up in method names at 3 bytes per char, while the length field used to be u8;
+    /// anything past 255 bytes was silently truncated. This locks in a full round trip beyond 255 bytes.
     #[test]
     fn hi_roundtrip_long_cjk_name() {
-        let long = format!("{}.求和", "示例目录与演示模块".repeat(10)); // 60 字 ≈ 180B + 6B
-        assert!(long.len() > 255, "用例得足够长，len={}", long.len());
+        let long = format!("{}.求和", "示例目录与演示模块".repeat(10)); // 60 chars, 180 B + 6 B
+        assert!(long.len() > 255, "test case must exceed 255 bytes, len={}", long.len());
         let entries = vec![sig(&long), sig("api.add")];
         let frame = build_hi(&entries);
         let body = &frame[4..];

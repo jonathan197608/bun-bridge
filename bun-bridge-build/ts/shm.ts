@@ -1,5 +1,5 @@
-// 共享内存 arena（Bun 侧）。布局与 rust/src/shm.rs 逐字节一致。
-// 每一侧只从自己的 region 分配、只写自己的 region，所以不需要跨进程锁。
+// Shared-memory arena (Bun side). The layout matches rust/src/shm.rs byte for byte.
+// Each side allocates from and writes only its own region, so no cross-process lock is needed.
 import fs, { statfsSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -23,7 +23,7 @@ export class ShmArena {
     this.freeSet = new Set(this.free);
   }
 
-  /** /dev/shm 可用字节（拿不到就返回 0，跳过检查） */
+  /** Free bytes on /dev/shm (0 when unavailable, which skips the check) */
   static availBytes(path: string): number {
     try {
       const st: any = statfsSync(dirname(path));
@@ -34,10 +34,10 @@ export class ShmArena {
     }
   }
 
-  /** 创建方：region A 归自己 */
+  /** Creator side: region A belongs to self */
   static create(path: string, slotSize: number, count: number): ShmArena {
-    // tmpfs 写超容量会 SIGBUS，建区前先按可用空间与 u32 偏移上限收敛槽数
-    const LIMIT = 0xffff_0000; // 头部偏移字段是 u32，留一点余量
+    // Writing past tmpfs capacity raises SIGBUS, so clamp the slot count by free space and the u32 offset cap first
+    const LIMIT = 0xffff_0000; // header offsets are u32; keep some headroom
     let n = count;
     const total = (c: number) => roundUp(HEADER_LEN + 2 * slotSize * c, 4096);
     if (total(n) > LIMIT) n = Math.max(1, Math.floor((LIMIT - HEADER_LEN) / (2 * slotSize)));
@@ -46,10 +46,10 @@ export class ShmArena {
       const fit = Math.floor(((avail * 0.9) - HEADER_LEN) / (2 * slotSize));
       if (fit < 1) {
         throw new Error(
-          `${dirname(path)} 空间不足：1 槽需 ${mb(total(1))}，可用 ${mb(avail)}（去调大 /dev/shm 或调小 RPC_SHM_SLOT）`,
+          `${dirname(path)} has too little space: one slot needs ${mb(total(1))}, ${mb(avail)} available (grow /dev/shm or shrink RPC_SHM_SLOT)`,
         );
       }
-      console.error(`[shm] 可用 ${mb(avail)}：槽数 ${n} → ${fit}`);
+      console.error(`[shm] ${mb(avail)} available: slot count ${n} -> ${fit}`);
       n = fit;
     }
     count = n;
@@ -71,7 +71,7 @@ export class ShmArena {
     return new ShmArena(map, slotSize, count, aOff, bOff);
   }
 
-  /** 加入方：region B 归自己 */
+  /** Joiner side: region B belongs to self */
   static open(path: string): ShmArena {
     const hdr = Buffer.alloc(HEADER_LEN);
     const fd = fs.openSync(path, "r+");
@@ -86,9 +86,9 @@ export class ShmArena {
     return new ShmArena(map, slotSize, count, bOff, aOff);
   }
 
-  /** 只占槽不写（等槽时可能重试，避免重复 memcpy）；没空槽/太大 → null */
-  /** 本端持有的槽位及其类别：请求(p) / 响应(r)。
-   *  两类分开计额：请求打满时仍能发响应，嵌套调用才不会互等。 */
+  /** Reserve without writing (retries avoid duplicate memcpy); returns null when no slot is free or the payload is too large */
+  /** Slots held locally and their class: request (p) / response (r).
+   *  Quotas are separate so a full request quota still allows responses and nested calls cannot deadlock. */
   private held = new Map<number, "req" | "resp">();
 
   heldCount(cls?: "req" | "resp") {
@@ -110,18 +110,18 @@ export class ShmArena {
     return slot;
   }
 
-  /** 调试：谁还没还 */
+  /** Debug: what has not been returned yet */
   outstandingSlots(): any {
     return { trace: [...this.trace.entries()], free: [...this.free], count: this.count };
   }
   private trace = new Map<number, number>();
 
-  /** 把字节写进已占的槽 */
+  /** Copy bytes into an already reserved slot */
   put(slot: number, bytes: Uint8Array) {
     this.map.set(bytes, this.ownOff + slot * this.slotSize);
   }
 
-  /** 已占槽的写区视图（供 encodeInto 直接写进共享内存，省一次大块拷贝） */
+  /** Writable view of a reserved slot (lets encodeInto write straight into shared memory, saving a large copy) */
   ownView(slot: number, len: number): Uint8Array {
     const off = this.ownOff + slot * this.slotSize;
     return this.map.subarray(off, off + len);
@@ -147,7 +147,7 @@ export class ShmArena {
       console.error(`[slot] RELEASE-NOT-HELD ${slot} free=${this.free.length}`);
     }
     if (this.freeSet.has(slot)) {
-      // 幂等：重复归还不入账（否则同一槽位会被发给两个帧）
+      // Idempotent: double frees do not count (otherwise one slot would be handed to two frames)
       if (TRACE_SLOT) console.error(`[slot] DUP-RELEASE ${slot} ignored free=${this.free.length}`);
       return;
     }

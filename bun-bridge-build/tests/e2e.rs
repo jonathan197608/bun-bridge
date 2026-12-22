@@ -1,5 +1,5 @@
-// 构建期行为端到端：glob 展开、方法表、重名与无匹配的 fail-close。
-// 不调用 bun（generate_only），所以不需要 Bun 环境。
+// Build-time behavior end to end: glob expansion, method table, duplicate names and no-match fail-close.
+// bun is never invoked (generate_only), so no Bun toolchain is required.
 
 use std::path::PathBuf;
 
@@ -33,7 +33,7 @@ fn glob_collects_every_file_and_method() {
         .expect("build");
 
     assert_eq!(art.entries.len(), 2, "{:?}", art.entries);
-    // 方法名带相对路径前缀（基准 = glob 的静态前缀 src）
+    // Names carry the relative path prefix (base = the glob's static prefix, src)
     let mut names: Vec<&str> = art.methods.iter().map(|m| m.name.as_str()).collect();
     names.sort();
     assert_eq!(names, vec!["a.add", "a.upper", "nested.b.rev"], "{names:?}");
@@ -45,8 +45,8 @@ fn glob_collects_every_file_and_method() {
     let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
     assert!(entry.contains("import * as m0 from"), "{entry}");
     assert!(entry.contains("import * as m1 from"), "{entry}");
-    // 同步函数生成同步 wrapper，async 才 await
-    // 线上名带前缀，调用的仍是源码原名
+    // Sync functions get a sync wrapper; only async ones await
+    // The wire name is prefixed while the call still targets the original export
     assert!(entry.contains("\"a.add\""), "{entry}");
     assert!(entry.contains("=> m0.add(p[0] as number"), "{entry}");
     assert!(entry.contains("async (p: any[]"), "{entry}");
@@ -56,7 +56,7 @@ fn glob_collects_every_file_and_method() {
 
 #[test]
 fn same_name_in_two_files_does_not_collide() {
-    // 带路径前缀后，跨文件同名天然不撞
+    // With path prefixes, same-name exports in different files no longer clash
     let root = tempdir("noclash");
     std::fs::write(root.join("src/a.ts"), "export function same(): void {}\n").unwrap();
     std::fs::write(root.join("src/nested/b.ts"), "export function same(): void {}\n").unwrap();
@@ -119,7 +119,7 @@ fn glob_without_match_fails_closed() {
     .out_dir(root.join("out"))
     .generate_only()
     .expect_err("should reject");
-    assert!(err.to_string().contains("没有匹配到"), "{err}");
+    assert!(err.to_string().contains("matched no files"), "{err}");
 
     let _ = std::fs::remove_dir_all(&root);
 }
