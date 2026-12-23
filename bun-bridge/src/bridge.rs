@@ -227,18 +227,23 @@ impl Bridge {
             cmd.env_remove("RPC_SHM_JOIN");
         }
         #[cfg(target_os = "linux")]
+        #[allow(unused_unsafe)] // `pre_exec` was safe before Rust 1.84; MSRV is 1.79
         {
             use std::os::unix::process::CommandExt;
             let ppid = unsafe { libc::getpid() };
-            // No orphan child, however the parent dies
-            cmd.pre_exec(move || {
-                unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-                // Close the fork/prctl race: parent already gone -> die now
-                if unsafe { libc::getppid() } != ppid {
-                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-                }
-                Ok(())
-            });
+            // No orphan child, however the parent dies. `pre_exec` is unsafe since Rust 1.84:
+            // the closure runs between fork and exec, so only async-signal-safe syscalls are
+            // permitted here (prctl/getppid/kill are direct syscalls and do not allocate).
+            unsafe {
+                cmd.pre_exec(move || {
+                    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+                    // Close the fork/prctl race: parent already gone -> die now
+                    if unsafe { libc::getppid() } != ppid {
+                        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                    }
+                    Ok(())
+                });
+            }
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,

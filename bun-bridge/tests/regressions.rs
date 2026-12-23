@@ -2,6 +2,7 @@
 
 use bun_bridge::{handler, methods, rpc::{Out, Peer}, shm::Shm, wire};
 use serde_json::json;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

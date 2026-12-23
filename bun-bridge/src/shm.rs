@@ -147,6 +147,7 @@ impl Shm {
 
     /// Creator side: region A belongs to self
     /// Free bytes on the target directory (0 when unavailable)
+    #[cfg(unix)]
     fn avail_bytes(path: &str) -> u64 {
         // A bare relative filename has an empty parent; statvfs("") fails and skips the check.
         let dir = std::path::Path::new(path)
@@ -166,6 +167,11 @@ impl Shm {
             }
             st.f_bavail as u64 * st.f_frsize as u64
         }
+    }
+
+    #[cfg(not(unix))]
+    fn avail_bytes(_path: &str) -> u64 {
+        0
     }
 
     pub fn create(path: &str, slot_size: usize, mut slot_count: usize) -> std::io::Result<Shm> {
