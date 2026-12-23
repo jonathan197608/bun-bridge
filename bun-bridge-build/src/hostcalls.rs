@@ -58,6 +58,13 @@ impl<'a> Visit<'a> for Called {
         }
         walk::walk_call_expression(self, e);
     }
+
+    fn visit_tagged_template_expression(&mut self, e: &TaggedTemplateExpression<'a>) {
+        if let Expression::Identifier(id) = &e.tag {
+            self.names.push(id.name.to_string());
+        }
+        walk::walk_tagged_template_expression(self, e);
+    }
 }
 
 /// Unresolved free identifiers (plus `declare` types), excluding JS/Bun/web built-ins.
@@ -248,5 +255,11 @@ export async function go(p: string): Promise<string> {
 export function 跑(): number { return 记录(1); }
 "#;
         assert_eq!(calls(src), vec!["记录".to_string()]);
+    }
+
+    #[test]
+    fn tagged_template_is_a_host_call() {
+        let src = "export function top(k: string): string { return hostTag`${k}`; }\n";
+        assert_eq!(calls(src), vec!["hostTag".to_string()]);
     }
 }

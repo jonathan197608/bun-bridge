@@ -54,6 +54,15 @@ fn bad_shm(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
 }
 
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    // kill(pid, 0) succeeds for a live process; EPERM also means it exists.
+    unsafe {
+        libc::kill(pid as libc::pid_t, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 /// Create/reuse the arena file without following symlinks or exposing payloads to other users.
 /// Reuse (e.g. a fixed `RPC_SHM` path after a crash) is allowed only for a regular file owned
 /// by this uid; permissions are tightened to 0600 before any truncation.
@@ -73,13 +82,36 @@ fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
     let f = match opts(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let f = opts(false).open(path)?;
+            use std::io::Read;
+            let mut f = opts(false).open(path)?;
             let md = f.metadata()?;
             if !md.file_type().is_file() || md.uid() != unsafe { libc::geteuid() } {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "refusing to reuse shm file not owned by this user",
                 ));
+            }
+            // A fixed RPC_SHM path may be reused after a crash, but never while another
+            // process still owns a live arena: truncating it would corrupt in-flight slots.
+            // Offset 32..36 stores the creator pid, written last during initialization.
+            let mut hdr = [0u8; 36];
+            let mut got = 0;
+            while got < hdr.len() {
+                match f.read(&mut hdr[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if got == hdr.len() && &hdr[0..4] == MAGIC {
+                let pid = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
+                if pid != 0 && pid_alive(pid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ResourceBusy,
+                        format!("shm arena at {path} is in use by pid {pid}"),
+                    ));
+                }
             }
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.set_len(0)?;
@@ -114,10 +146,12 @@ impl Shm {
     /// Creator side: region A belongs to self
     /// Free bytes on the target directory (0 when unavailable)
     fn avail_bytes(path: &str) -> u64 {
+        // A bare relative filename has an empty parent; statvfs("") fails and skips the check.
         let dir = std::path::Path::new(path)
             .parent()
             .and_then(|p| p.to_str())
-            .unwrap_or("/dev/shm")
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".")
             .to_owned();
         let c = match std::ffi::CString::new(dir) {
             Ok(c) => c,
@@ -188,6 +222,8 @@ impl Shm {
         map[20..24].copy_from_slice(&(a_len as u32).to_le_bytes());
         map[24..28].copy_from_slice(&(b_off as u32).to_le_bytes());
         map[28..32].copy_from_slice(&(a_len as u32).to_le_bytes());
+        // Written last: an existing arena with a live creator pid must never be reinitialized.
+        map[32..36].copy_from_slice(&std::process::id().to_le_bytes());
 
         Ok(Shm {
             map: UnsafeCell::new(map),

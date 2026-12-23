@@ -7,7 +7,7 @@
 //! Extension-less specifiers try `.ts`, `.js` and `/index.*`; a `.js` specifier also tries the
 //! matching `.ts`, which is what `NodeNext` style sources write.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
@@ -34,10 +34,22 @@ struct Ref {
 /// (file, exported name) pairs that are used by another file. `ALL` means every export of that file.
 pub fn referenced(files: &[PathBuf]) -> Result<HashSet<(PathBuf, String)>, String> {
     let known: HashSet<&PathBuf> = files.iter().collect();
-    let mut out: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut parsed: Vec<(PathBuf, String, Vec<Ref>)> = Vec::with_capacity(files.len());
     for f in files {
         let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        for r in parse_imports(f, &src)? {
+        let refs = parse_imports(f, &src)?;
+        parsed.push((f.clone(), src, refs));
+    }
+    // `export * as ns from "./m"` binds `ns` to the whole module `./m` for importers.
+    let mut reexports: HashMap<(PathBuf, String), PathBuf> = HashMap::new();
+    for (f, src, _) in &parsed {
+        for (name, target) in export_namespace_stars(f, src)? {
+            reexports.insert((f.clone(), name), target);
+        }
+    }
+    let mut out: HashSet<(PathBuf, String)> = HashSet::new();
+    for (f, src, refs) in &parsed {
+        for r in refs {
             let Some(target) = resolve(f, &r.spec) else {
                 continue;
             };
@@ -46,13 +58,41 @@ pub fn referenced(files: &[PathBuf]) -> Result<HashSet<(PathBuf, String)>, Strin
             }
             for n in &r.names {
                 out.insert((target.clone(), n.clone()));
+                // `import { u } from "./a"` where `a` re-exports `* as u from "./m"`:
+                // `u.leaf` in this file is internal to `m`.
+                if let Some(real) = reexports.get(&(target.clone(), n.clone())) {
+                    if known.contains(real) {
+                        for m in ns_members(f, src, n)? {
+                            out.insert((real.clone(), m));
+                        }
+                    }
+                }
             }
             if r.star {
                 out.insert((target.clone(), ALL.to_string()));
             }
             if let Some(ns) = &r.ns {
-                for m in ns_members(f, &src, ns)? {
+                for m in ns_members(f, src, ns)? {
                     out.insert((target.clone(), m));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `export * as ns from "./m"` declarations of one file: (exported name, resolved module)
+fn export_namespace_stars(path: &Path, src: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+    let mut out = Vec::new();
+    for stmt in &program.body {
+        if let Statement::ExportAllDeclaration(d) = stmt {
+            if let Some(exported) = &d.exported {
+                if let Some(target) =
+                    resolve(path, d.source.value.as_str().unwrap_or_default())
+                {
+                    out.push((module_name(exported), target));
                 }
             }
         }
@@ -116,11 +156,11 @@ fn parse_imports(path: &Path, src: &str) -> Result<Vec<Ref>, String> {
                 }
                 out.push(r);
             }
-            // `export * from "./m"` (also `export * as ns from "./m"`)
+            // `export * from "./m"` or `export * as ns from "./m"`
             Statement::ExportAllDeclaration(d) => {
                 let mut r = Ref {
                     spec: d.source.value.as_str().unwrap_or_default().to_string(),
-                    star: true,
+                    star: d.exported.is_none(),
                     ..Default::default()
                 };
                 if let Some(exported) = &d.exported {
@@ -167,12 +207,28 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
     }
     impl<'a> Visit<'a> for Members<'a> {
         fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
-            if let MemberExpression::StaticMemberExpression(s) = m {
-                if let Expression::Identifier(o) = &s.object {
-                    if o.name == self.ns {
-                        self.out.push(s.property.name.to_string());
+            match m {
+                MemberExpression::StaticMemberExpression(s) => {
+                    if let Expression::Identifier(o) = &s.object {
+                        if o.name == self.ns {
+                            self.out.push(s.property.name.to_string());
+                        }
                     }
                 }
+                MemberExpression::ComputedMemberExpression(c) => {
+                    if let Expression::Identifier(o) = &c.object {
+                        if o.name == self.ns {
+                            // `u["leaf"]` names one member; `u[key]` may touch any export.
+                            match &c.expression {
+                                Expression::StringLiteral(s) => {
+                                    self.out.push(s.value.as_str().unwrap_or_default().to_string())
+                                }
+                                _ => self.out.push(ALL.to_string()),
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             walk::walk_member_expression(self, m);
         }
@@ -405,6 +461,55 @@ mod tests {
         let set = referenced(&files).unwrap();
         assert!(is_internal(&set, &files[0], "helper"), "{set:?}");
         assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn computed_namespace_member_hides_members() {
+        let d = tmp("computed");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function leaf(a: number): number { return a }\nexport function other(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import * as u from \"./util\";\nexport function top(a: number): number { return u[\"leaf\"](a) }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(is_internal(&set, &files[0], "leaf"), "{set:?}");
+        assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_reexport_hides_only_used_members() {
+        let d = tmp("staras");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function leaf(a: number): number { return a }\nexport function other(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.ts"), "export * as u from \"./util\";\n").unwrap();
+        std::fs::write(
+            d.join("b.ts"),
+            "import { u } from \"./a\";\nexport function top(a: number): number { return u.leaf(a) }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("a.ts")).unwrap(),
+            std::fs::canonicalize(d.join("b.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(is_internal(&set, &files[0], "leaf"), "{set:?}");
+        assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
+        assert!(is_internal(&set, &files[1], "u"), "{set:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -371,3 +371,20 @@ async fn oversized_response_reports_blob_vs_slot() {
     drop(server);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn reusing_live_shm_arena_is_refused() {
+    let path = "/tmp/bb-regress-live-arena.shm";
+    let _ = std::fs::remove_file(path);
+    let a = Shm::create(path, 1024, 4).unwrap();
+    let (slot, _) = a.alloc_write(b"HELLO").unwrap();
+    let b = Shm::open(path).unwrap();
+    assert_eq!(b.view(slot, 5).unwrap(), b"HELLO");
+    let err = Shm::create(path, 1024, 4).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+    assert_eq!(b.view(slot, 5).unwrap(), b"HELLO", "live arena must not be truncated");
+    drop(a);
+    drop(b);
+    // After the creator exits, a stale file with its pid may be reused after a crash.
+    let _ = std::fs::remove_file(path);
+}

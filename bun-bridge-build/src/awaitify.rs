@@ -56,6 +56,9 @@ struct CallSite {
     is_host: bool,
     /// For `ns.foo()` / `default.foo()` calls: (imported binding, member name)
     member: Option<(String, String)>,
+    /// For `ns[key]()` / `default[key]()` calls where `key` is not a literal: the imported binding.
+    /// Resolved conservatively: if any export of that module becomes async, await the call.
+    dynamic_module: Option<String>,
     target: Option<usize>,
     awaitable: bool,
     awaited: bool,
@@ -133,7 +136,10 @@ impl<'a> Visit<'a> for Collector<'a> {
             }
         }
         self.scopes.push(HashMap::new());
+        let prev_decl_fn = self.decl_fn;
+        self.decl_fn = false;
         walk::walk_function(self, f, flags);
+        self.decl_fn = prev_decl_fn;
         self.scopes.pop();
         self.stack.pop();
     }
@@ -155,14 +161,18 @@ impl<'a> Visit<'a> for Collector<'a> {
             self.allow(e);
         }
         self.scopes.push(HashMap::new());
+        let prev_decl_fn = self.decl_fn;
+        self.decl_fn = false;
         walk::walk_arrow_function_expression(self, f);
+        self.decl_fn = prev_decl_fn;
         self.scopes.pop();
         self.stack.pop();
     }
 
     fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
-        let info = match &e.callee {
-            Expression::Identifier(id) => Some((id.name.to_string(), id.span.start, None)),
+        // (name, callee_start, static member, dynamic module binding)
+        let info: Option<(String, u32, Option<(String, String)>, Option<String>)> = match &e.callee {
+            Expression::Identifier(id) => Some((id.name.to_string(), id.span.start, None, None)),
             Expression::StaticMemberExpression(m) => {
                 if let Expression::Identifier(obj) = &m.object {
                     self.callee_spans.insert(m.property.span.start);
@@ -170,28 +180,39 @@ impl<'a> Visit<'a> for Collector<'a> {
                         format!("{}.{}", obj.name, m.property.name),
                         e.span.start,
                         Some((obj.name.to_string(), m.property.name.to_string())),
+                        None,
                     ))
                 } else {
                     None
                 }
             }
             Expression::ComputedMemberExpression(m) => {
-                if let (Expression::Identifier(obj), Some(prop)) =
-                    (&m.object, static_prop_name(&m.expression))
-                {
-                    self.callee_spans.insert(m.expression.span().start);
-                    Some((
-                        format!("{}.{}", obj.name, prop),
-                        e.span.start,
-                        Some((obj.name.to_string(), prop)),
-                    ))
+                if let Expression::Identifier(obj) = &m.object {
+                    if let Some(prop) = static_prop_name(&m.expression) {
+                        self.callee_spans.insert(m.expression.span().start);
+                        Some((
+                            format!("{}.{}", obj.name, prop),
+                            e.span.start,
+                            Some((obj.name.to_string(), prop)),
+                            None,
+                        ))
+                    } else {
+                        // Unknown property name: cannot resolve the callee statically, so record
+                        // the module binding and conservatively await if any export turns async.
+                        Some((
+                            format!("{}[...]", obj.name),
+                            e.callee.span().start,
+                            None,
+                            Some(obj.name.to_string()),
+                        ))
+                    }
                 } else {
                     None
                 }
             }
             _ => None,
         };
-        if let Some((name, callee_start, member)) = info {
+        if let Some((name, callee_start, member, dynamic_module)) = info {
             let start = e.span.start;
             let before = &self.src[..start as usize];
             let line = before.matches('\n').count() + 1;
@@ -199,7 +220,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             self.callee_spans.insert(callee_start);
             self.calls.push(CallSite {
                 file: self.file,
-                is_host: member.is_none() && self.host.contains(&name),
+                is_host: member.is_none() && dynamic_module.is_none() && self.host.contains(&name),
                 name,
                 call_start: start,
                 callee_start,
@@ -207,6 +228,7 @@ impl<'a> Visit<'a> for Collector<'a> {
                 column,
                 caller: self.caller(),
                 member,
+                dynamic_module,
                 target: None,
                 awaitable: false,
                 awaited: false,
@@ -370,9 +392,10 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
-        if !p.computed {
-            self.allow(&p.value);
+        if p.computed {
+            self.awaitable.insert(p.key.span().start);
         }
+        self.allow(&p.value);
         walk::walk_object_property(self, p);
     }
 
@@ -452,6 +475,36 @@ impl<'a> Visit<'a> for Collector<'a> {
         }
         walk::walk_sequence_expression(self, e);
     }
+
+    fn visit_tagged_template_expression(&mut self, e: &TaggedTemplateExpression<'a>) {
+        if let Expression::Identifier(id) = &e.tag {
+            let start = e.span.start;
+            let before = &self.src[..start as usize];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map(|s| s.chars().count() + 1).unwrap_or(1);
+            self.callee_spans.insert(id.span.start);
+            self.calls.push(CallSite {
+                file: self.file,
+                is_host: self.host.contains(id.name.as_str()),
+                name: id.name.to_string(),
+                call_start: start,
+                callee_start: id.span.start,
+                line,
+                column,
+                caller: self.caller(),
+                member: None,
+                dynamic_module: None,
+                target: None,
+                awaitable: false,
+                awaited: false,
+                needs_await: false,
+            });
+        }
+        for x in &e.quasi.expressions {
+            self.allow(x);
+        }
+        walk::walk_tagged_template_expression(self, e);
+    }
 }
 
 impl<'a> Collector<'a> {
@@ -483,6 +536,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let mut ns_bound: Vec<HashSet<String>> = vec![HashSet::new(); sources.len()];
     let mut fn_binds: HashMap<(usize, u32), String> = HashMap::new();
     let mut unresolved: Vec<HashSet<String>> = Vec::with_capacity(sources.len());
+    let mut export_ns: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
 
     for (i, src) in sources.iter().enumerate() {
         let alloc = Allocator::default();
@@ -497,6 +551,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut defaults[i],
             &mut export_refs[i],
         );
+        collect_export_namespaces(&program, &paths[i], &mut export_ns[i]);
         collect_fn_binds(&program, i, &mut fn_binds);
         collect_ns_destructuring(
             &program,
@@ -506,6 +561,23 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut ns_bound[i],
         )?;
         unresolved.push(hostcalls::unresolved_names(&paths[i], src)?);
+    }
+
+    // `import { u } from "./a"` where `a` has `export * as u from "./m"`: `u.leaf()` and
+    // `u[key]()` in the importer resolve against `m`, just like a direct namespace import.
+    for i in 0..sources.len() {
+        let mut extra: Vec<(String, PathBuf)> = Vec::new();
+        for (local, (target, exported)) in &imported[i] {
+            if let Some(real) = file_of
+                .get(target)
+                .and_then(|ti| export_ns[*ti].get(exported))
+            {
+                extra.push((local.clone(), real.clone()));
+            }
+        }
+        for (local, real) in extra {
+            namespaces[i].entry(local).or_insert(real);
+        }
     }
 
     // 2. Collect functions, calls and awaitable positions
@@ -610,7 +682,22 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     loop {
         let mut changed = false;
         for s in &mut calls {
-            let need = s.is_host || s.target.map(|t| fns[t].needs_async).unwrap_or(false);
+            let need = if let Some(obj) = &s.dynamic_module {
+                namespaces[s.file]
+                    .get(obj)
+                    .or_else(|| defaults[s.file].get(obj))
+                    .and_then(|t| file_of.get(t).copied())
+                    .map(|ti| {
+                        exports[ti].values().any(|pos| {
+                            index
+                                .get(&(ti, *pos))
+                                .is_some_and(|&fi| fns[fi].needs_async)
+                        })
+                    })
+                    .unwrap_or(false)
+            } else {
+                s.is_host || s.target.map(|t| fns[t].needs_async).unwrap_or(false)
+            };
             if need && !s.needs_await {
                 s.needs_await = true;
                 changed = true;
@@ -799,6 +886,25 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         awakened,
         awaits,
     })
+}
+
+/// `export * as ns from "./m"` exports a namespace object bound to the whole module `m`.
+fn collect_export_namespaces(
+    program: &Program<'_>,
+    path: &Path,
+    out: &mut HashMap<String, PathBuf>,
+) {
+    for stmt in &program.body {
+        if let Statement::ExportAllDeclaration(d) = stmt {
+            if let Some(exported) = &d.exported {
+                if let Some(target) =
+                    imports::resolve(path, d.source.value.as_str().unwrap_or_default())
+                {
+                    out.insert(module_name(exported), target);
+                }
+            }
+        }
+    }
 }
 
 fn collect_names(
@@ -1524,6 +1630,78 @@ mod tests {
         let src = "export function getFn() { return hostGet; }\n";
         let err = one_err(&d, "a.ts", src);
         assert!(err.contains("`hostGet` is unresolved") && err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dynamic_computed_member_call_propagates_await() {
+        let d = tmp("dynkey");
+        let u = d.join("u.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string { return hostGet(k); }\n";
+        let sa = "import * as u from \"./u\";\nexport function top(k: string, key: string): string { return u[key](k); }\n";
+        std::fs::write(&u, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![std::fs::canonicalize(&u).unwrap(), std::fs::canonicalize(&a).unwrap()];
+        let p = plan(&paths, &[su.to_string(), sa.to_string()]).unwrap();
+        assert!(p.sources[0].contains("await hostGet(k)"), "{}", p.sources[0]);
+        assert!(p.sources[1].contains("export async function top"), "{}", p.sources[1]);
+        assert!(p.sources[1].contains("return await u[key](k)"), "{}", p.sources[1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn export_star_as_namespace_call_propagates_await() {
+        let d = tmp("staras");
+        let u = d.join("u.ts");
+        let a = d.join("a.ts");
+        let b = d.join("b.ts");
+        let su = "export function leaf(k: string): string { return hostGet(k); }\n";
+        let sa = "export * as u from \"./u\";\n";
+        let sb = "import { u } from \"./a\";\nexport function top(k: string): string { return u.leaf(k); }\n";
+        for (p, s) in [(&u, su), (&a, sa), (&b, sb)] {
+            std::fs::write(p, s).unwrap();
+        }
+        let paths = [&u, &a, &b].iter().map(|p| std::fs::canonicalize(p).unwrap()).collect::<Vec<_>>();
+        let p = plan(&paths, &[su.to_string(), sa.to_string(), sb.to_string()]).unwrap();
+        assert!(p.sources[2].contains("export async function top"), "{}", p.sources[2]);
+        assert!(p.sources[2].contains("await u.leaf(k)"), "{}", p.sources[2]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn computed_object_key_is_awaitable() {
+        let d = tmp("objkey");
+        let src = "export function top(k: string): any { return { [hostKey()]: 1 }; }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("[await hostKey()]"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("export async function top"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nested_function_expression_does_not_mark_local_bindings() {
+        let d = tmp("nestedfn");
+        // `cb` inside the arrow shadows the async exported `cb` with a plain string; it must not
+        // be treated as a function binding (which would trigger a false 4b value-use error).
+        let src = "export function cb(k: string): string { return hostGet(k); }\n\
+                   export function top(k: string): string {\n\
+                   \x20 const f = () => { const cb = k; return cb; };\n\
+                   \x20 return f();\n\
+                   }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("async function cb"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("const cb = k; return cb;"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tagged_template_host_call_is_awaited() {
+        let d = tmp("tagged");
+        let src = "export function top(k: string): string { return hostTag`${k}`; }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("await hostTag`${k}`"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("Promise<string>"), "{}", p.sources[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -114,10 +114,13 @@ export function encAck(slots: number[]): Uint8Array {
   return out;
 }
 
+/** Parse a RES body; returns null on a truncated frame (matching Rust's parse_res). */
 export function readRes(b: Uint8Array) {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const base = HEAD;
+  if (b.byteLength < base + 12) return null;
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const mlen = dv.getUint16(base + 8, true);
+  if (b.byteLength < base + 12 + mlen) return null;
   return {
     rkind: b[8], // rkind from the header
     slot: dv.getUint32(base, true),

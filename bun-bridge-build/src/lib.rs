@@ -417,7 +417,7 @@ impl Build {
                 "cargo:warning=bun-bridge: target {target} != host {host}; bun --aot cannot cross-compile, so using bun compile --no-aot (~78 MB, JIT startup). Build on a {target} machine for AOT"
             );
         }
-        let child = out.join(if cfg!(windows) { "rpc-child.exe" } else { "rpc-child" });
+        let child = out.join(bun::child_bin_name(&target));
 
         // 4. Compile
         if skip_compile {

@@ -219,6 +219,10 @@ export class RpcEndpoint {
     }
     if (h.kind === KIND.RES) {
       const r = readRes(body);
+      if (!r) {
+        this.close(new RpcError("short res frame"));
+        return;
+      }
       this.onResponse(h.id, r);
       return;
     }
@@ -305,14 +309,14 @@ export class RpcEndpoint {
   }
 
   /** Response slots live in the peer region: ACK on every path (errors, RT_NONE, late responses). */
-  private releaseResSlot(r: ReturnType<typeof readRes>) {
+  private releaseResSlot(r: NonNullable<ReturnType<typeof readRes>>) {
     if (r.slot) {
       this.frees.push(r.slot);
       this.kickFrees();
     }
   }
 
-  private onResponse(id: number, r: ReturnType<typeof readRes>) {
+  private onResponse(id: number, r: NonNullable<ReturnType<typeof readRes>>) {
     const p = this.pending.get(id);
     if (!p) {
       this.releaseResSlot(r);
@@ -344,8 +348,11 @@ export class RpcEndpoint {
       const text = dec2.decode(view);
       try {
         v = JSON.parse(text);
-      } catch {
-        v = text;
+      } catch (e: any) {
+        // Match Rust's decode_res: a bad JSON payload is an error, never silently a string.
+        this.releaseResSlot(r);
+        p.rej(new RpcError(`res not json: ${e?.message ?? e}`));
+        return;
       }
     } else {
       v = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
@@ -435,18 +442,23 @@ export class RpcEndpoint {
     return new Promise<T>((res, rej) => {
       const ms = timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000;
       this.outInflight++;
+      let settled = false;
+      const settle = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        this.outInflight--;
+        fn();
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        this.outInflight--;
-        rej(new RpcError(`timeout after ${ms}ms: ${tag}`));
+        settle(() => rej(new RpcError(`timeout after ${ms}ms: ${tag}`)));
       }, ms);
       (timer as any).unref?.();
       this.pending.set(id, { res: res as any, rej, timer, method: tag });
       void this.emit({ i: id, mi, p: params }).catch((e) => {
         this.pending.delete(id);
         clearTimeout(timer);
-        this.outInflight--;
-        rej(e);
+        settle(() => rej(e));
       });
     });
   }
@@ -542,6 +554,7 @@ export class RpcEndpoint {
     }
     const deadline = Date.now() + (this.opts.slotWaitMs ?? 30_000);
     for (;;) {
+      if (this.closed) return null;
       this.flushFrees(); // return owed slots first, or the two sides wait on each other
       if (this.canAlloc(cls, need)) {
         const descs: Array<[number, number]> = [];
@@ -567,7 +580,8 @@ export class RpcEndpoint {
       const left = deadline - Date.now();
       if (left <= 0) return null;
       this.slotWaits++;
-      const ok = await this.waitSlot(left, () => this.canAlloc(cls, need));
+      const ok = await this.waitSlot(left, () => this.closed || this.canAlloc(cls, need));
+      if (this.closed) return null;
       if (!ok && !this.canAlloc(cls, need)) return null;
     }
   }
@@ -614,7 +628,7 @@ export class RpcEndpoint {
 
   /** Single exit: requests, notifications and responses all leave here, keeping slots and frames in step */
   private async emit(msg: any) {
-    if (this.closed) return;
+    if (this.closed) throw new RpcError("channel closed");
 
     // ---- request / notification ----
     if (msg.p !== undefined) {
@@ -622,6 +636,11 @@ export class RpcEndpoint {
       if (blobs.length) {
         if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
         const descs = await this.allocSlots(blobs, "req");
+        if (this.closed) {
+          // The channel closed while awaiting slots: hand them back instead of leaking them.
+          if (descs) for (const [slot] of descs) this.shm.release(slot);
+          throw new RpcError("channel closed");
+        }
         if (!descs) {
           const q = this.quota();
           throw new RpcError(
@@ -665,6 +684,10 @@ export class RpcEndpoint {
     if (blob) {
       if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
       const descs = await this.allocSlots([blob], "resp");
+      if (this.closed) {
+        if (descs) this.shm.release(descs[0][0]);
+        throw new RpcError("channel closed");
+      }
       if (!descs) throw new RpcError("shm slots exhausted: sender waited too long");
       [slot, len] = descs[0];
     }
@@ -677,7 +700,9 @@ export class RpcEndpoint {
     if (this.draining) return;
     this.draining = true;
     try {
-      while (this.queue.length && !this.closed) {
+      // Frames queued before close() (notably a decode-failure ACK flushed right before close)
+      // must still go out; otherwise an already-running drain would drop them.
+      while (this.queue.length) {
         const batch = this.queue;
         this.queue = [];
         let total = 0;

@@ -102,6 +102,16 @@ pub fn normalize_target(t: &str) -> String {
     triple_to_bun(t).unwrap_or_else(|| t.to_string())
 }
 
+/// Output filename for the compiled child, derived from the **target** rather than the build
+/// machine OS so cross-compiling from Linux/macOS to Windows still produces `rpc-child.exe`.
+pub fn child_bin_name(target: &str) -> &'static str {
+    if target.contains("windows") {
+        "rpc-child.exe"
+    } else {
+        "rpc-child"
+    }
+}
+
 /// Compile the child binary and return the artifact path.
 pub fn compile(
     bun_bin: &str,
@@ -111,7 +121,7 @@ pub fn compile(
     minify: bool,
     aot: bool,
 ) -> Result<PathBuf, BunError> {
-    let bin = out.join(if cfg!(windows) { "rpc-child.exe" } else { "rpc-child" });
+    let bin = out.join(child_bin_name(target));
     let mut cmd = Command::new(bun_bin);
     // Always go through `bun compile` (shorthand for `bun build --compile --aot`),
     // then state intent explicitly with --aot / --no-aot instead of relying on an implicit default.
@@ -183,5 +193,13 @@ mod tests {
         assert_eq!(normalize_target("bun-linux-arm64"), "bun-linux-arm64");
         assert_eq!(normalize_target("aarch64-unknown-linux-gnu"), "bun-linux-arm64");
         assert_eq!(normalize_target("weird"), "weird");
+    }
+
+    #[test]
+    fn child_bin_name_follows_target() {
+        assert_eq!(child_bin_name("bun-windows-x64"), "rpc-child.exe");
+        assert_eq!(child_bin_name("x86_64-pc-windows-msvc"), "rpc-child.exe");
+        assert_eq!(child_bin_name("bun-linux-x64"), "rpc-child");
+        assert_eq!(child_bin_name("bun-darwin-arm64"), "rpc-child");
     }
 }

@@ -9,6 +9,17 @@ const C = fs.constants as any;
 const NOFOLLOW = C.O_NOFOLLOW ?? 0;
 const uid = () => (typeof process.getuid === "function" ? process.getuid() : null);
 
+/** Whether the process that created an existing arena is still alive (EPERM = exists, no permission). */
+function pidAlive(pid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === "EPERM";
+  }
+}
+
 /** Open the arena without following symlinks; reuse only a regular file owned by this uid, with mode 0600. */
 function openArena(path: string, size?: number): { fd: number; fresh: boolean } {
   try {
@@ -28,8 +39,24 @@ function openArena(path: string, size?: number): { fd: number; fresh: boolean } 
       fs.closeSync(fd);
       throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
     }
+    // Offset 32..36 stores the creator pid, written last during initialization. A fixed RPC_SHM
+    // path may be reused after a crash, but never while its creator is still alive.
+    const hdr = Buffer.alloc(36);
+    let got = 0;
+    while (got < hdr.length) {
+      const n = fs.readSync(fd, hdr, got, hdr.length - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got === hdr.length && hdr.toString("ascii", 0, 4) === "RSHM" && hdr.readUInt32LE(4) === 1) {
+      const owner = hdr.readUInt32LE(32);
+      if (owner > 0 && pidAlive(owner)) {
+        fs.closeSync(fd);
+        throw new Error(`shm arena at ${path} is in use by pid ${owner}`);
+      }
+    }
     fs.fchmodSync(fd, 0o600);
-    fs.ftruncateSync(fd, 0);
+    fs.ftruncateSync(fd, size);
     return { fd, fresh: false };
   }
 }
@@ -63,7 +90,7 @@ export class ShmArena {
   /** Free bytes on /dev/shm (0 when unavailable, which skips the check) */
   static availBytes(path: string): number {
     try {
-      const st: any = statfsSync(dirname(path));
+      const st: any = statfsSync(dirname(path) || ".");
       if (!st) return 0;
       return Number(st.bavail) * Number(st.bsize);
     } catch {
@@ -109,6 +136,8 @@ export class ShmArena {
     buf.writeUInt32LE(aLen, 20);
     buf.writeUInt32LE(bOff, 24);
     buf.writeUInt32LE(aLen, 28);
+    // Written last: an existing arena with a live creator pid must never be reinitialized.
+    buf.writeUInt32LE(process.pid >>> 0, 32);
     const { fd } = openArena(path, size);
     let map: Uint8Array;
     try {
