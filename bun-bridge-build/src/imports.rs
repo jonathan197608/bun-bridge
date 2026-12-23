@@ -170,7 +170,7 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
     Ok(v.out)
 }
 
-fn resolve(from: &Path, spec: &str) -> Option<PathBuf> {
+pub(crate) fn resolve(from: &Path, spec: &str) -> Option<PathBuf> {
     if !(spec.starts_with('.') || spec.starts_with('/')) {
         return None; // bare package name or alias: not part of the scan set
     }

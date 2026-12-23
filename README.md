@@ -148,25 +148,38 @@ The Rust side implements it like any other method (`peer.register("hostLog", "s"
 - a bare call is resolved by name with no prefix, so the Rust method name must equal the identifier used in the source;
 - `Artifact::host_calls` exposes the collected list, sorted and deduplicated, for build scripts that want to assert on it.
 
-### Awaiting is mandatory
+### Host calls look synchronous
 
-A host call is a round trip, so it always returns a `Promise`. Only four use sites are accepted; anything else would silently operate on the Promise object, so the **build fails** with `file:line:column`:
+A host call is a cross-process round trip, so at runtime it is a `Promise`. The build removes that difference instead of pushing it onto business code: the scanned tree is mirrored into `OUT_DIR/src`, and on the mirror
 
-| use site | build |
-|---|---|
-| `await hostLog(x)` | ok |
-| `return hostLog(x)` inside an `async` function | ok |
-| `hostLog(x).then(...)` / `.catch(...)` / `.finally(...)` | ok |
-| `hostLog(x);` as a statement of its own (fire and forget) | ok |
-| `const r = hostLog(x)` / `if (hostLog(x))` / `String(hostLog(x))` / `hostLog(hostRead(x))` | **error** |
+- every function that reaches a host call (directly, or through the local call graph, in this file or an imported one) becomes `async`;
+- its return annotation `: T` becomes `: Promise<T>`;
+- every call on that path — the host call itself and every call to a function that became async — gets `await`;
+- exports whose function became async are awaited by the generated wrapper, so the Rust side still sees the declared `T`.
 
-Measured behaviour without `await` (Bun 1.5.0): `typeof hostLog(x)` gives `"object"`, `String(hostLog(x))` gives `"[object Promise]"` — wrong values, no error. A dropped Promise that the host answers with an error surfaces as an uncaught rejection on stderr; the child keeps running and later calls still work.
-
-Declare the host function as returning a `Promise` so the editor catches this too:
+The source therefore works exactly as written:
 
 ```ts
-declare const hostLog: (m: string) => Promise<string>;
+declare const hostGet: (k: string) => string;
+
+export function read(k: string): string {
+  return hostGet(k);        // no `await`, no `async`: the build inserts both
+}
 ```
+
+Only the mirror under `OUT_DIR` is rewritten; the original files are never modified.
+
+Not rewritable, so the build fails closed instead of producing a silent wrong value:
+
+| source shape | why |
+|---|---|
+| `function f(a = hostGet())` | `await` is not allowed in a parameter default |
+| class field initializer / decorator using a host call | same |
+| object or class method, getter/setter, constructor, generator | cannot become `async function` by inserting one keyword |
+| passing an async-ified function as a value (`arr.map(f)`, `setTimeout(f, 0)`) | the callee would receive a `Promise`; await the call site by hand instead |
+
+Two consequences: keep the bridged sources under the entry directory (relative imports pointing outside it are not mirrored), and a function that became async now types as `Promise<T>` (irrelevant at runtime, bun strips types).
+
 
 ## Type mapping (child-side scanning)
 

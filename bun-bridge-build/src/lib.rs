@@ -16,6 +16,7 @@
 
 pub mod bun;
 mod ast;
+pub mod awaitify;
 pub mod codegen;
 pub mod hostcalls;
 pub mod imports;
@@ -36,8 +37,8 @@ pub enum Error {
     Scan(scan::ScanError),
     /// A method name belongs to exactly one side; two exports of the same name in one file also count
     Duplicate(String),
-    /// A host call whose value is used without awaiting it (it would silently be a Promise)
-    Unawaited(String),
+    /// A host call path could not be rewritten into async/await (see `awaitify`)
+    Rewrite(String),
     /// A source file did not parse (fail the build instead of dropping methods or host calls)
     Parse(String),
     /// Name or signature too long: the HI length field is u16, so reject it at build time instead of truncating on the wire
@@ -56,7 +57,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Scan(e) => write!(f, "scan: {e}"),
             Error::Parse(s) => write!(f, "parse: {s}"),
-            Error::Unawaited(s) => write!(f, "{s}"),
+            Error::Rewrite(s) => write!(f, "rewrite: {s}"),
             Error::NameTooLong(n) => write!(f, "{n}"),
             Error::Duplicate(n) => write!(
                 f,
@@ -300,20 +301,7 @@ impl Build {
             // Collect host calls before the export check: a file with no exports may still call out
             let src = std::fs::read_to_string(&abs)?;
             let hc = hostcalls::required_host_calls(&abs, &src).map_err(Error::Parse)?;
-            if let Some(m) = hc.unawaited.first() {
-                return Err(Error::Unawaited(format!(
-                    "{}:{}:{}: host call `{}` is not awaited — a host call is a round trip and returns a Promise, \
-                     so use `await {}()`, `return {}()` inside an async function, `{}()...then(...)`, or a statement on its own",
-                    abs.display(),
-                    m.line,
-                    m.column,
-                    m.name,
-                    m.name,
-                    m.name,
-                    m.name
-                )));
-            }
-            for n in hc.names {
+            for n in hc {
                 if !host_calls.contains(&n) {
                     host_calls.push(n);
                 }
@@ -371,12 +359,50 @@ impl Build {
         hidden.sort();
         host_calls.sort();
 
-        // 3. Emit the entry
+        // 3. Host calls look synchronous in the source: mirror the tree and rewrite the call paths
+        //    (async + await) so business code never has to think about the process boundary.
         let entries_abs: Vec<PathBuf> = files
             .iter()
             .map(|(e, _)| std::path::absolute(e).unwrap_or_else(|_| e.clone()))
             .collect();
-        let entry_ts = codegen::emit_entry(&out, &entries_abs, &all, &host_calls)?;
+        let entry_files = if host_calls.is_empty() {
+            entries_abs.clone()
+        } else {
+            let sources: Vec<String> = files
+                .iter()
+                .map(|(e, _)| std::fs::read_to_string(e).map_err(Error::Io))
+                .collect::<Result<_, _>>()?;
+            let plan = awaitify::plan(&entries_abs, &sources).map_err(Error::Rewrite)?;
+            let base = &files[0].1;
+            let dst = out.join("src");
+            mirror_tree(base, &dst)?;
+            for (i, (e, _)) in files.iter().enumerate() {
+                if !plan.changed[i] {
+                    continue;
+                }
+                let rel = e.strip_prefix(base).unwrap_or(e.as_path());
+                let p = dst.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&p, &plan.sources[i])?;
+            }
+            let changed = plan.changed.iter().filter(|c| **c).count();
+            eprintln!(
+                "[bun-bridge] {changed} file(s) rewritten for host calls: {} await(s) inserted",
+                plan.awaits
+            );
+            for (idx, f) in all.iter_mut() {
+                if plan.awakened.contains(&(*idx, f.orig.clone())) {
+                    f.is_async = true;
+                }
+            }
+            files
+                .iter()
+                .map(|(e, _)| dst.join(e.strip_prefix(base).unwrap_or(e.as_path())))
+                .collect()
+        };
+        let entry_ts = codegen::emit_entry(&out, &entry_files, &all, &host_calls)?;
 
         let target = self
             .target
@@ -423,6 +449,27 @@ impl Build {
             skipped: skip_compile,
         })
     }
+}
+
+/// Copy a source tree so the rewritten files keep working relative imports
+fn mirror_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            mirror_tree(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Canonical path when the file exists; import resolution compares canonical paths

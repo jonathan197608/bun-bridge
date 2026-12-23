@@ -71,6 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hs = bridge.call("api.askHost", json!(["hi host"])).await?;
     println!("askHost = {}", hs.as_str().unwrap_or_default());
 
+    // Same host method, called with plain synchronous source code (no async/await in api.ts)
+    let hs2 = bridge.call("api.askHostSync", json!(["sync style"])).await?;
+    println!("askHostSync = {}", hs2.as_str().unwrap_or_default());
+
     // Plain JavaScript (plain/text.js): the signature comes from the JSDoc above each export
     let plain = bridge.call("plain.text.shout", json!(["plain js"])).await?;
     println!("js.shout = {}", plain.as_str().unwrap_or_default());

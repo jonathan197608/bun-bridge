@@ -231,3 +231,47 @@ fn host_calls_are_collected_from_bare_identifiers() {
     assert!(entry.contains("expects: HOST_CALLS"), "{entry}");
     assert!(entry.contains("(globalThis as any)[n] = "), "{entry}");
 }
+
+#[test]
+fn host_call_paths_are_rewritten_on_a_mirror() {
+    let root = tempdir("rewrite");
+    std::fs::write(
+        root.join("src/a.ts"),
+        "declare const hostGet: (k: string) => string;\n\
+         export function read(k: string): string {\n\
+         \x20 return hostGet(k);\n\
+         }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+
+    // The entry imports the mirror, and the mirror is what carries async/await
+    assert!(art.entry_ts.starts_with(&out), "{:?}", art.entry_ts);
+    let mirror = std::fs::read_to_string(out.join("src/a.ts")).unwrap();
+    assert!(mirror.contains("export async function read"), "{mirror}");
+    assert!(mirror.contains("Promise<string>"), "{mirror}");
+    assert!(mirror.contains("return await hostGet(k)"), "{mirror}");
+    // The original source is untouched
+    let original = std::fs::read_to_string(root.join("src/a.ts")).unwrap();
+    assert!(!original.contains("async"), "{original}");
+}
+
+#[test]
+fn non_rewritable_host_call_fails_the_build() {
+    let root = tempdir("nowrite");
+    std::fs::write(
+        root.join("src/a.ts"),
+        "declare const hostGet: () => string;\n\
+         export function f(a: string = hostGet()): string { return a; }\n",
+    )
+    .unwrap();
+    let err = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .unwrap_err();
+    assert!(format!("{err}").contains("cannot be awaited here"), "{err}");
+}

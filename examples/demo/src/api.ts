@@ -49,3 +49,9 @@ declare const hostLog: (msg: string) => Promise<string>;
 export async function askHost(msg: string): Promise<string> {
   return await hostLog(msg);
 }
+
+// Written as if the host call were synchronous: the build inserts async/await for the boundary
+export function askHostSync(msg: string): string {
+  const r = hostLog(msg);
+  return String(r);
+}

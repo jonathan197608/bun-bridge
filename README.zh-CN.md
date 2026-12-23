@@ -151,25 +151,38 @@ Rust 端按普通方法实现即可（`peer.register("hostLog", "s", "s", ...)`�
 - 裸调用按名字直接匹配，不带任何前缀，所以 Rust 的方法名要与源码里的标识符完全一致；
 - `Artifact::host_calls` 暴露收集到的名单（已排序去重），供 build script 断言。
 
-### await 是硬要求
+### 宿主调用写起来仍是同步的
 
-宿主调用是一次跨进程往返，必然返回 `Promise`。只接受下面四种用法，其余一律**构建期失败**并给出 `文件:行:列`：
+宿主调用是跨进程往返，运行时必然是 `Promise`。构建期把这个差异抹平，而不是推给业务代码：扫描目录整树镜像到 `OUT_DIR/src`，在镜像上
 
-| 写法 | 构建 |
-|---|---|
-| `await hostLog(x)` | 通过 |
-| `async` 函数里 `return hostLog(x)` | 通过 |
-| `hostLog(x).then(...)` / `.catch(...)` / `.finally(...)` | 通过 |
-| 单独一条语句 `hostLog(x);`（不管返回值） | 通过 |
-| `const r = hostLog(x)` / `if (hostLog(x))` / `String(hostLog(x))` / `hostLog(hostRead(x))` | **报错** |
+- 凡是能到达宿主调用的函数（直接调用，或经本文件 / 被 import 文件的本地调用链）一律变 `async`；
+- 其返回注解 `: T` 同步改成 `: Promise<T>`；
+- 这条链上的每个调用点——宿主调用本身，以及调用「已变 async 的函数」的地方——都补 `await`；
+- 变成 async 的导出方法，由生成的 wrapper 负责 await，Rust 端拿到的仍是声明里的 `T`。
 
-不写 `await` 的实测后果（Bun 1.5.0）：`typeof hostLog(x)` 得到 `"object"`，`String(hostLog(x))` 得到 `"[object Promise]"`——拿到的是错误值，且不报错。丢弃返回值而宿主返回错误时，会以未捕获拒绝打到 stderr，子端不退出、后续调用正常。
-
-建议把宿主函数声明成返回 `Promise`，编辑器也能同步报错：
+所以源码照同步写法写就行：
 
 ```ts
-declare const hostLog: (m: string) => Promise<string>;
+declare const hostGet: (k: string) => string;
+
+export function read(k: string): string {
+  return hostGet(k);        // 不写 await、不写 async，构建期自动补
+}
 ```
+
+只改 `OUT_DIR` 下的镜像，原文件一个字节都不动。
+
+无法改写时构建期直接失败（fail-close，绝不产出静默错值）：
+
+| 源码形态 | 原因 |
+|---|---|
+| `function f(a = hostGet())` | 参数默认值里不允许 `await` |
+| 类字段初始值 / 装饰器里调宿主 | 同上 |
+| 对象方法、类方法、getter/setter、constructor、generator | 插一个关键字变不成 `async function` |
+| 把已变 async 的函数当值传递（`arr.map(f)`、`setTimeout(f, 0)`） | 被调用方会拿到 `Promise`；请在该调用点手工 await |
+
+两点配套约束：桥接源码要放在入口目录下（指向目录外的相对 import 不会被镜像）；变 async 的函数在类型层面变成 `Promise<T>`，运行期无影响（bun 只剥类型）。
+
 
 ## 类型映射（子端扫描规则）
 
