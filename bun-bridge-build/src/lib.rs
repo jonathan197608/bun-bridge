@@ -385,7 +385,11 @@ impl Build {
             let plan = awaitify::plan(&entries_abs, &sources).map_err(Error::Rewrite)?;
             let base = &files[0].1;
             let dst = out.join("src");
+            let base_canon = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
             mirror_tree(base, &dst)?;
+            // Mirror-copied files are not awaitify-rewritten, but can still have relative imports
+            // that escape `base`; fix those too so the mirrored tree resolves exactly like the source.
+            rewrite_tree_external_specifiers(&dst, base, &base_canon)?;
             for (i, (e, _)) in files.iter().enumerate() {
                 if !plan.changed[i] {
                     continue;
@@ -395,7 +399,12 @@ impl Build {
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&p, &plan.sources[i])?;
+                // Rewritten files live under `dst`, so relative imports that leave `base` would
+                // resolve against the mirrored tree instead of the original source tree. Point
+                // those specifiers at the original absolute file (Bun accepts absolute imports).
+                let text = rewrite_external_specifiers(&plan.sources[i], &entries_abs[i], &base_canon)
+                    .map_err(Error::Parse)?;
+                std::fs::write(&p, text)?;
             }
             let changed = plan.changed.iter().filter(|c| **c).count();
             eprintln!(
@@ -461,28 +470,147 @@ impl Build {
     }
 }
 
-/// Copy a source tree so the rewritten files keep working relative imports
+/// Copy a source tree so the rewritten files keep working relative imports.
+/// Skips `dst` itself (an `out_dir` nested inside the source tree would otherwise recurse forever).
 fn mirror_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    let src_c = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_c = std::fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
+    // `out` may live under `src` (e.g. `src/generated`): skip the whole top-level branch.
+    let skip_name = dst_c.strip_prefix(&src_c).ok().and_then(|r| {
+        r.components()
+            .next()
+            .map(|c| c.as_os_str().to_os_string())
+    });
+    mirror_tree_inner(src, dst, skip_name.as_deref(), &dst_c)
+}
+
+fn mirror_tree_inner(
+    src: &Path,
+    dst: &Path,
+    skip_name: Option<&std::ffi::OsStr>,
+    dst_c: &Path,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == "node_modules" || name == ".git" {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name == "node_modules" || name == ".git" || name.starts_with('.') {
+            continue;
+        }
+        if skip_name == Some(file_name.as_os_str()) {
             continue;
         }
         let from = entry.path();
+        // Also guard against a symlink resolving inside the output directory.
+        if let Ok(canon_from) = std::fs::canonicalize(&from) {
+            if canon_from.starts_with(dst_c) {
+                continue;
+            }
+        }
         let to = dst.join(entry.file_name());
         // Use file_type() (no symlink follow), matching walk(): a symlink to an ancestor
         // would otherwise recurse forever and overflow the stack.
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            mirror_tree(&from, &to)?;
+            mirror_tree_inner(&from, &to, None, dst_c)?;
         } else if ft.is_file() {
             std::fs::copy(&from, &to)?;
         }
     }
     Ok(())
+}
+
+/// Replace relative import specifiers that resolve outside `base` with absolute paths.
+/// Rewritten sources are mirrored to `<out>/src`, so `../shared/x` there would no longer
+/// reach `<base>/../shared/x`; Bun accepts absolute import specifiers and keeps resolution exact.
+fn rewrite_external_specifiers(src: &str, from: &Path, base: &Path) -> Result<String, String> {
+    let specs = imports::specifiers_with_spans(from, src)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (spec, start, end) in specs {
+        if !(spec.starts_with('.') || spec.starts_with('/')) {
+            continue;
+        }
+        let Some(target) = imports::resolve(from, &spec) else {
+            continue;
+        };
+        if target.starts_with(base) {
+            continue;
+        }
+        let abs = json_string(&target.to_string_lossy().replace('\\', "/"));
+        edits.push((start as usize, end as usize, abs));
+    }
+    if edits.is_empty() {
+        return Ok(src.to_string());
+    }
+    edits.sort_by_key(|(s, _, _)| *s);
+    let mut out = String::with_capacity(src.len() + 64 * edits.len());
+    let mut prev = 0usize;
+    for (start, end, replacement) in edits {
+        if start < prev {
+            return Err(format!("{}: overlapping import specifiers", from.display()));
+        }
+        out.push_str(&src[prev..start]);
+        out.push_str(&replacement);
+        prev = end;
+    }
+    out.push_str(&src[prev..]);
+    Ok(out)
+}
+
+/// Apply `rewrite_external_specifiers` to every source file copied into the mirrored tree.
+/// `rel` maps a mirrored file back to its original path so relative specifiers resolve from there.
+fn rewrite_tree_external_specifiers(
+    dst: &Path,
+    src_base: &Path,
+    base_canon: &Path,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dst)? {
+        let entry = entry?;
+        let from = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            rewrite_tree_external_specifiers(&from, src_base, base_canon)?;
+        } else if ft.is_file() {
+            let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs") {
+                continue;
+            }
+            let Ok(rel) = from.strip_prefix(dst) else {
+                continue;
+            };
+            let orig = src_base.join(rel);
+            let text = std::fs::read_to_string(&from)?;
+            let fixed = rewrite_external_specifiers(&text, &orig, base_canon)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if fixed != text {
+                std::fs::write(&from, fixed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Canonical path when the file exists; import resolution compares canonical paths
@@ -572,4 +700,80 @@ fn write_runtime(out: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_relative_import_is_rewritten_to_absolute() {
+        let d = std::env::temp_dir().join(format!("bb-ext-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("shared")).unwrap();
+        let shared = d.join("shared/h.ts");
+        std::fs::write(&shared, "export const P = 'p:';\n").unwrap();
+        let src = "import { P } from \"../shared/h\";\nexport function f(k: string): string { return P + hostGet(k); }\n";
+        let entry = d.join("src/a.ts");
+        std::fs::write(&entry, src).unwrap();
+        let base = canon(&d.join("src"));
+        let out = rewrite_external_specifiers(src, &entry, &base).unwrap();
+        let expected = format!(
+            "import {{ P }} from \"{}\";\nexport function f(k: string): string {{ return P + hostGet(k); }}\n",
+            canon(&shared).to_string_lossy().replace('\\', "/")
+        );
+        assert_eq!(out, expected);
+        // Internal relative imports stay relative so the mirrored tree keeps working.
+        std::fs::write(d.join("src/b.ts"), "export const B = 1;\n").unwrap();
+        let src2 = "import { B } from \"./b\";\nexport function g(): number { return B + hostGet(1); }\n";
+        assert_eq!(rewrite_external_specifiers(src2, &entry, &base).unwrap(), src2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mirror_tree_skips_nested_out_dir() {
+        let d = std::env::temp_dir().join(format!("bb-mirror-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/generated/src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "export const A = 1;\n").unwrap();
+        std::fs::write(d.join("src/generated/src/entry.ts"), "// generated\n").unwrap();
+        let dst = d.join("src/generated/src");
+        mirror_tree(&d.join("src"), &dst).unwrap();
+        assert!(d.join("src/generated/src/a.ts").exists());
+        assert!(d.join("src/generated/src/entry.ts").exists());
+        assert!(!d.join("src/generated/src/generated").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mirrored_unchanged_files_also_rewrite_external_imports() {
+        let d = std::env::temp_dir().join(format!("bb-mirror-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("shared")).unwrap();
+        let shared = d.join("shared/h.ts");
+        std::fs::write(&shared, "export const P = 'p:';\n").unwrap();
+        std::fs::write(
+            d.join("src/a.ts"),
+            "import { P } from \"../shared/h\";\nexport function f(k: string): string { return P + hostGet(k); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("src/b.ts"),
+            "import { P } from \"../shared/h\";\nexport const Q = P + '!';\n",
+        )
+        .unwrap();
+        let out = d.join("out");
+        Build::new(d.join("src"))
+            .out_dir(&out)
+            .generate_only()
+            .unwrap();
+        let abs = canon(&shared).to_string_lossy().replace('\\', "/");
+        for name in ["a.ts", "b.ts"] {
+            let body = std::fs::read_to_string(out.join("src").join(name)).unwrap();
+            assert!(body.contains(&abs), "{name}: {body}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

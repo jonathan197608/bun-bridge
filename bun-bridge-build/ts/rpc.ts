@@ -208,7 +208,11 @@ export class RpcEndpoint {
 
   /** Read loop. It must run on its own and never await a business handler */
   async run(stream: ReadableStream<Uint8Array>) {
-    const decode = makeDecoder((body) => this.onFrame(body));
+    const decode = makeDecoder((body) => {
+      // A chunk may hold several frames; stop at the first one that closes the channel so
+      // later frames cannot emit responses/ACKs onto a dead sink.
+      if (!this.closed) this.onFrame(body);
+    });
     const reader = stream.getReader();
     try {
       for (;;) {
@@ -485,7 +489,7 @@ export class RpcEndpoint {
 
   // ---------------- send ----------------
   async call<T = any>(method: string, params: any[] = [], timeoutMs?: number): Promise<T> {
-    await this.awaitReady(this.opts.defaultTimeoutMs ?? 20_000);
+    await this.awaitReady(timeoutMs ?? this.opts.defaultTimeoutMs ?? 20_000);
     // A name missing from the negotiated table cannot go on the wire: reject locally, matching the peer's behavior
     const mi = this.idx.get(method);
     if (mi === undefined) throw new RpcError(`method not in table: ${method}`);

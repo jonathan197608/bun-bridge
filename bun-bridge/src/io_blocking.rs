@@ -121,6 +121,56 @@ mod tests {
         assert!(matches!(res, Ok(Err(e)) if e.message.contains("channel closed")));
         t.join().unwrap();
     }
+
+    struct MultiFrameReader {
+        data: Vec<u8>,
+        pos: usize,
+        peer: Arc<Peer>,
+        read_after_close: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Read for MultiFrameReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.peer.is_closed() {
+                self.read_after_close
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reader_stops_after_fatal_frame_in_same_chunk() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        peer.silence();
+        let hi = crate::wire::build_hi(&[crate::wire::SigEntry {
+            name: "a".into(),
+            params: String::new(),
+            ret: "v".into(),
+        }])
+        .unwrap();
+        let ack = crate::wire::build_ack(&[]);
+        // HI negotiates, second HI shuts down, trailing ACK must never be read/dispatched.
+        let mut data = Vec::new();
+        data.extend_from_slice(&hi);
+        data.extend_from_slice(&hi);
+        data.extend_from_slice(&ack);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = MultiFrameReader {
+            data,
+            pos: 0,
+            peer: peer.clone(),
+            read_after_close: flag.clone(),
+        };
+        let t = spawn_reader(peer.clone(), reader);
+        t.join().unwrap();
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(peer.is_closed());
+        assert_eq!(peer.pending_len(), 0);
+    }
 }
 
 /// Reader thread: split frames and dispatch. Responses are handled in place (no hop);
@@ -132,6 +182,13 @@ pub fn spawn_reader<R: Read + Send + 'static>(
     std::thread::Builder::new()
         .name("rpc-reader".into())
         .spawn(move || loop {
+            // A bad frame or EOF shuts the endpoint down; stop before dispatching further frames
+            // (a single read chunk may contain more frames queued behind the fatal one).
+            // A bad frame or EOF shuts the endpoint down; stop before dispatching further frames
+            // (a single read chunk may contain more frames queued behind the fatal one).
+            if peer.is_closed() {
+                break;
+            }
             match read_body_sync(&mut input) {
                 Ok(Some(body)) => peer.dispatch(body),
                 Ok(None) => {

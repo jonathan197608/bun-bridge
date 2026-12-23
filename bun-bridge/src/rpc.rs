@@ -761,6 +761,11 @@ impl Peer {
             .is_ok()
     }
 
+    /// Whether the endpoint has been shut down (EOF / protocol error / owner drop).
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.ready_rx.borrow() == 2
+    }
+
     /// Push pending acks after every processed frame: waiting for the next outgoing frame is not allowed,
     /// otherwise two sides waiting on slots never emit the ack that frees them (all 12 peer slots held, zero local).
     fn kick_frees(&self) {

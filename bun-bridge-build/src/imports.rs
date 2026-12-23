@@ -31,6 +31,30 @@ struct Ref {
     star: bool,
 }
 
+/// Runtime import/re-export specifiers of one file with their string-literal spans (`start..end`, including quotes).
+/// Used to rewrite specifiers that escape the mirrored source tree into absolute paths.
+pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(String, u32, u32)>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+    let mut out = Vec::new();
+    for stmt in &program.body {
+        let source = match stmt {
+            Statement::ImportDeclaration(d) if !d.import_kind.is_type() => Some(&d.source),
+            Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => Some(&d.source),
+            Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => Some(&d.source),
+            _ => None,
+        };
+        if let Some(s) = source {
+            out.push((
+                s.value.as_str().unwrap_or_default().to_string(),
+                s.span.start,
+                s.span.end,
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// (file, exported name) pairs that are used by another file. `ALL` means every export of that file.
 pub fn referenced(files: &[PathBuf]) -> Result<HashSet<(PathBuf, String)>, String> {
     let known: HashSet<&PathBuf> = files.iter().collect();
