@@ -267,6 +267,8 @@ pub struct Peer {
     next_id: AtomicU64,
     /// Locally declared methods (name -> signature + implementation)
     local: Mutex<HashMap<String, LocalMethod>>,
+    /// Read-only globals pushed one-way by the parent in HI (always empty on the child)
+    readonly_globals: Mutex<Vec<wire::ReadonlyGlobal>>,
     /// Negotiated union: index equals mi; idx maps name -> mi
     table: Mutex<Vec<String>>,
     idx: Mutex<HashMap<String, u16>>,
@@ -325,6 +327,7 @@ impl Peer {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(id_start),
             local: Mutex::new(HashMap::new()),
+            readonly_globals: Mutex::new(Vec::new()),
             table: Mutex::new(Vec::new()),
             idx: Mutex::new(HashMap::new()),
             ready,
@@ -391,7 +394,81 @@ impl Peer {
         v
     }
 
-    /// Union method table after negotiation (index equals mi)
+    /// Push a read-only global variable to the child during HI negotiation.
+    /// Parent-only and one-way: must be set before `start()`, and the child verifies both the
+    /// read-only flag and that none of its JS/TS sources reassign the variable.
+    pub fn set_readonly_global(
+        &self,
+        name: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<(), RpcErr> {
+        let name = name.into();
+        if self.hi_sent.load(Ordering::Acquire) {
+            return Err(RpcErr::msg(format!(
+                "cannot set readonly global `{name}` after HI; pass it in start_with_setup or BridgeConfig"
+            )));
+        }
+        if !wire::valid_global_name(&name) {
+            return Err(RpcErr::msg(format!("invalid readonly global name: `{name}`")));
+        }
+        fn finite(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+                serde_json::Value::Array(a) => a.iter().all(finite),
+                serde_json::Value::Object(o) => o.values().all(finite),
+                _ => true,
+            }
+        }
+        if !finite(&value) {
+            return Err(RpcErr::msg(format!("non-finite number in readonly global `{name}`")));
+        }
+        let encoded = serde_json::to_vec(&value)
+            .map_err(|e| RpcErr::msg(format!("readonly global `{name}` is not JSON: {e}")))?;
+        if encoded.len() > wire::MAX_GLOBAL_VALUE {
+            return Err(RpcErr::msg(format!(
+                "readonly global `{name}` value too large ({} > {} bytes)",
+                encoded.len(),
+                wire::MAX_GLOBAL_VALUE
+            )));
+        }
+        let mut globals = self
+            .readonly_globals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if globals.iter().any(|g| g.name == name) {
+            return Err(RpcErr::msg(format!("duplicate readonly global: `{name}`")));
+        }
+        if globals.len() >= wire::MAX_GLOBALS {
+            return Err(RpcErr::msg(format!("too many readonly globals (max {})", wire::MAX_GLOBALS)));
+        }
+        let total: usize = globals
+            .iter()
+            .map(|g| serde_json::to_vec(&g.value).map(|v| v.len()).unwrap_or(0))
+            .sum::<usize>()
+            + encoded.len();
+        if total > wire::MAX_GLOBALS_TOTAL {
+            return Err(RpcErr::msg(format!(
+                "readonly globals total exceeds {} bytes",
+                wire::MAX_GLOBALS_TOTAL
+            )));
+        }
+        globals.push(wire::ReadonlyGlobal {
+            name,
+            ro: wire::GLOBAL_RO,
+            value,
+        });
+        globals.sort_by(|a, b| crate::methods::cmp_js_str(&a.name, &b.name));
+        Ok(())
+    }
+
+    /// Snapshot of the read-only globals that will be sent in HI.
+    pub fn readonly_globals(&self) -> Vec<wire::ReadonlyGlobal> {
+        self.readonly_globals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Default timeout in milliseconds; used by `call`, `notify` and the handshake.
     pub fn set_default_timeout(&self, d: Duration) {
         // Saturate instead of truncating u128 -> u64, and cap so `Instant + timeout` cannot overflow.
@@ -414,7 +491,8 @@ impl Peer {
     /// Send HI: once by the parent after spawn, once by the child before its read loop
     pub fn start(&self) {
         let table = self.local_table();
-        match crate::wire::build_hi(&table) {
+        let globals = self.readonly_globals();
+        match crate::wire::build_hi_with_globals(&table, &globals) {
             Ok(frame) => {
                 self.hi_sent.store(true, Ordering::Release);
                 if self.tx.try_send(frame).is_err() {
@@ -1250,5 +1328,27 @@ mod tests {
         assert!(err.message.contains("bad bytes slot"), "{}", err.message);
         assert_eq!(deferred, vec![9999]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn readonly_globals_are_pushed_one_way_in_hi() {
+        let (peer, mut rx) = Peer::new("parent", 4, None, 1);
+        assert!(peer.set_readonly_global("__proto__", json!(1)).is_err());
+        assert!(peer.set_readonly_global("1bad", json!(1)).is_err());
+        peer.set_readonly_global("CONFIG", json!({"env": "prod", "n": 3})).unwrap();
+        peer.set_readonly_global("$label", json!("中文值")).unwrap();
+        assert!(peer.set_readonly_global("CONFIG", json!(2)).is_err());
+        peer.start();
+        let frame = rx.recv().await.unwrap();
+        let (entries, globals) = wire::parse_hi_with_globals(&frame[4..], true).unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(globals.len(), 2);
+        assert_eq!(globals[0].name, "$label");
+        assert_eq!(globals[1].name, "CONFIG");
+        assert_eq!(globals[1].value, json!({"env": "prod", "n": 3}));
+        assert!(globals.iter().all(|g| g.ro == wire::GLOBAL_RO));
+        // The parent must reject a child that attempts to push globals (one-way).
+        assert!(wire::parse_hi(&frame[4..]).is_none());
+        assert!(peer.set_readonly_global("LATE", json!(1)).is_err());
     }
 }

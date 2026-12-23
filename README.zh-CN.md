@@ -7,6 +7,7 @@ Rust 主进程 ⇄ Bun 子进程（`bun compile --aot` 原生二进制）的**�
 - 通道：stdin/stdout 上的**定长二进制帧**（`len:u32` + 16 B 头 + 定长值区），线上没有 JSON 信封。
 - 大块：字符串 / 字节一律走 `/dev/shm`，参数方向**零拷贝**（Bun 侧 `encodeInto` 直写映射区）。
 - 方法表：两侧各自声明，启动时一帧 `HI` 交换，取并集按名字字典序编号，线上只传 `u16` 下标。
+- 只读全局：`HI` 同时允许主端**单向推送**只读全局变量；子端静态校验源码无重赋值并装成不可写全局，违者 fail-close。
 - 铁律：**一个方法名只能有一侧实现**（父端 / 子端不允许同名），同名启动即 `duplicate method` 断链。
 
 ```rust
@@ -150,6 +151,26 @@ Rust 端按普通方法实现即可（`peer.register("hostLog", "s", "s", ...)`�
 - 宿主调用天然异步，返回 `Promise`，需要 `await`（或在 `async` 函数里直接 return）；
 - 裸调用按名字直接匹配，不带任何前缀，所以 Rust 的方法名要与源码里的标识符完全一致；
 - `Artifact::host_calls` 暴露收集到的名单（已排序去重），供 build script 断言。
+
+### 主端推送只读全局变量
+
+`HI` 协商阶段主端可单向推送 JSON 值作为子端的只读全局变量；子端在 `onHi` 中完成三层校验后才继续协商：
+
+```rust
+let cfg = bun_bridge::BridgeConfig::default()
+    .readonly_global("DEMO_CONFIG", serde_json::json!({ "mode": "prod" }));
+let bridge = bun_bridge::Bridge::start_with_setup(cfg, |peer| { /* register ... */ }).await?;
+// 也可以用 peer.set_readonly_global(name, value)（仅限 HI 前）
+```
+
+```ts
+declare const DEMO_CONFIG: { mode: string }; // 类型声明，无运行时赋值
+export function readConfig(): string { return DEMO_CONFIG.mode; }
+```
+
+- 协议层：HI 帧追加全局段，每条带 `ro=1` 只读标志；父端拒绝子端反向推送（单向），并限制名称（ASCII 标识符、禁 `__proto__` / `prototype` / `constructor` / `globalThis`）与体积（单值 ≤ 1 MiB、总量 ≤ 4 MiB、数量 ≤ 1024）。
+- 构建期：`bun-bridge-build` 用 oxc 语义作用域扫描子端源码中所有对自由全局的赋值 / 更新 / `delete` / 循环写与 `globalThis.X`、`globalThis[key]` 写入，写入 `entry.ts` 的 `GLOBAL_WRITES`（含文件行号，局部变量遮蔽不算）。
+- 子端启动期：HI 到达时逐条核对 `ro` 标志、全局名与 `GLOBAL_WRITES`（含动态 `globalThis` 写通配）及是否已存在同名全局，再把值装成 `writable:false, configurable:false` 并做描述符与写入试探自检；任一不通过即打印 `[rpc] fatal` 并退出，父端快速断链而非空等超时。
 
 ### 宿主调用写起来仍是同步的
 

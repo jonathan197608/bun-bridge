@@ -18,6 +18,7 @@ pub mod bun;
 mod ast;
 pub mod awaitify;
 pub mod codegen;
+pub mod globals;
 pub mod hostcalls;
 pub mod imports;
 pub mod scan;
@@ -375,13 +376,22 @@ impl Build {
             .iter()
             .map(|(e, _)| std::path::absolute(e).unwrap_or_else(|_| e.clone()))
             .collect();
+        let sources: Vec<String> = files
+            .iter()
+            .map(|(e, _)| std::fs::read_to_string(e).map_err(Error::Io))
+            .collect::<Result<_, _>>()?;
+        // Static check: every free-global write in the child's sources, matched against the
+        // parent's read-only globals at HI time to fail closed on reassignment.
+        let mut global_writes = globals::global_writes(&entries_abs, &sources).map_err(Error::Parse)?;
+        // Keep generated diagnostics relative so no build-machine paths end up in the child binary.
+        for w in &mut global_writes {
+            if let Ok(rel) = Path::new(&w.file).strip_prefix(&files[0].1) {
+                w.file = rel.to_string_lossy().replace('\\', "/");
+            }
+        }
         let entry_files = if host_calls.is_empty() {
             entries_abs.clone()
         } else {
-            let sources: Vec<String> = files
-                .iter()
-                .map(|(e, _)| std::fs::read_to_string(e).map_err(Error::Io))
-                .collect::<Result<_, _>>()?;
             let plan = awaitify::plan(&entries_abs, &sources).map_err(Error::Rewrite)?;
             let base = &files[0].1;
             let dst = out.join("src");
@@ -421,7 +431,7 @@ impl Build {
                 .map(|(e, _)| dst.join(e.strip_prefix(base).unwrap_or(e.as_path())))
                 .collect()
         };
-        let entry_ts = codegen::emit_entry(&out, &entry_files, &all, &host_calls)?;
+        let entry_ts = codegen::emit_entry(&out, &entry_files, &all, &host_calls, &global_writes)?;
 
         let target = self
             .target

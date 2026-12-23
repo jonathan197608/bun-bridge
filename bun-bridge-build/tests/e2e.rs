@@ -371,3 +371,29 @@ fn mirror_tree_does_not_follow_symlink_loops() {
     assert!(entry.contains("already defined; host shim skipped"), "{entry}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn entry_ts_lists_free_global_writes() {
+    let root = tempdir("globals");
+    std::fs::write(
+        root.join("src/a.ts"),
+        "declare const DEMO_CONFIG: { mode: string };\n\
+         export function go(x: number): string {\n\
+           const DEMO_CONFIG = { mode: String(x) };\n\
+           DEMO_CONFIG.mode = \"local\";\n\
+           OTHER_GLOBAL = 1;\n\
+           return DEMO_CONFIG.mode + String(OTHER_GLOBAL);\n\
+         }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("globalWrites: GLOBAL_WRITES"), "{entry}");
+    assert!(entry.contains("name: \"OTHER_GLOBAL\", file: \"a.ts\", line: 5, column: 1"), "{entry}");
+    assert!(!entry.contains("name: \"DEMO_CONFIG\""), "{entry}");
+    let _ = std::fs::remove_dir_all(&root);
+}

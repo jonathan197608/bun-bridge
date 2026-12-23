@@ -31,6 +31,8 @@ pub struct BridgeConfig {
     pub args: Vec<String>,
     /// Whether the child inherits stderr (default: yes, so its logs reach the parent's stderr)
     pub inherit_stderr: bool,
+    /// Read-only globals pushed one-way to the child in HI (parent-only)
+    pub readonly_globals: Vec<(String, Value)>,
 }
 
 impl Default for BridgeConfig {
@@ -44,6 +46,7 @@ impl Default for BridgeConfig {
             timeout: Duration::from_millis(env_timeout_ms()),
             args: Vec::new(),
             inherit_stderr: true,
+            readonly_globals: Vec::new(),
         }
     }
 }
@@ -64,6 +67,13 @@ impl BridgeConfig {
         self.shm_slot = 128 << 20;
         self.shm_count = 24;
         self.timeout = Duration::from_secs(60);
+        self
+    }
+
+    /// Declare a read-only global pushed one-way to the child during HI negotiation.
+    /// The child verifies the read-only flag and that its JS/TS sources never reassign the name.
+    pub fn readonly_global(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.readonly_globals.push((name.into(), value));
         self
     }
 }
@@ -206,6 +216,19 @@ impl Bridge {
             }
         };
 
+        // Endpoint is created before spawn so invalid config fails without launching a child.
+        let has_shm = shm.is_some();
+        let (peer, out_rx) = Peer::new("rust-parent", 8192, shm, 1);
+        peer.set_default_timeout(cfg.timeout);
+        for (name, value) in &cfg.readonly_globals {
+            if let Err(e) = peer.set_readonly_global(name.clone(), value.clone()) {
+                if !user_shm {
+                    let _ = std::fs::remove_file(&shm_path);
+                }
+                return Err(BridgeError::Handshake(e.message));
+            }
+        }
+
         // 2. Spawn: fd0/fd1 belong to the protocol, stderr is left for logs
         let mut cmd = Command::new(&cfg.child);
         cmd.args(&cfg.args)
@@ -222,7 +245,7 @@ impl Bridge {
         // Only tell the child about an arena the parent actually created. If `Shm::create` failed,
         // leaving RPC_SHM set would make the child create a second arena of its own (e.g. under a
         // different cwd for a relative path), producing asymmetric shm state between the two sides.
-        if shm.is_some() {
+        if has_shm {
             cmd.env("RPC_SHM_JOIN", "1");
         } else {
             cmd.env_remove("RPC_SHM");
@@ -260,8 +283,6 @@ impl Bridge {
         let child_in = child.stdin.take().expect("stdin piped");
 
         // 3. Endpoint: parent ids start at 1 (odd), child ids start at 2 (even)
-        let (peer, out_rx) = Peer::new("rust-parent", 8192, shm, 1);
-        peer.set_default_timeout(cfg.timeout);
         // Parent methods must be registered before HI, otherwise they miss the negotiation table
         if let Some(f) = setup {
             f(&peer);
@@ -291,6 +312,16 @@ impl Bridge {
     /// Must be called before HI (`Bridge::start_with_setup`); returns an error if called afterwards.
     pub fn register(&self, name: &str, params: &str, ret: &str, h: Handler) -> Result<(), RpcErr> {
         self.peer.register(name, params, ret, h)
+    }
+
+    /// Push a read-only global to the child. Must be called before HI (normally via
+    /// `BridgeConfig::readonly_global` or `start_with_setup`), otherwise returns an error.
+    pub fn set_readonly_global(
+        &self,
+        name: impl Into<String>,
+        value: Value,
+    ) -> Result<(), RpcErr> {
+        self.peer.set_readonly_global(name, value)
     }
 
     /// Call a child method (returns `Out`: `Val(Value)` or `Bytes(Vec<u8>)`)

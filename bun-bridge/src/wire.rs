@@ -6,12 +6,15 @@
 //!   2 mi     u16  method index
 //!   4 id     u32  call id (parent odd, child even); ACK uses 0
 //!   8 rkind  u8   RES only: 0=none 1=s 2=j 3=b 4=err
-//!   9..15 reserved
+//!   9       flags HI only: bit 0 = HI_FLAG_GLOBALS (read-only globals appended below)
+//!   10..15 reserved
 //!
 //! REQ/NOTI body: vals[8*nargs] right after the header, types[nargs] at the end of the frame
 //! RES    body: slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
 //! ACK    body: n u32 | slot u32 * n
 //! HI     body: count u16 | count * (nlen u16|name|plen u16|params|rlen u16|ret)
+//!              [if HI_FLAG_GLOBALS] gcount u16 | gcount * (nlen u16|name|ro u8|vlen u32|json)
+//! Globals are strictly parent -> child (one-way), and `ro` must be 1.
 
 pub const KIND_REQ: u8 = 1;
 pub const KIND_RES: u8 = 2;
@@ -33,8 +36,46 @@ pub const AT_Z: u8 = 4;
 
 pub const HEAD: usize = 16;
 
+/// HI flag: the frame carries a parent -> child read-only globals section after the method table.
+pub const HI_FLAG_GLOBALS: u8 = 0x01;
+/// `ro` byte of every pushed global; the child rejects anything else.
+pub const GLOBAL_RO: u8 = 1;
+/// Sentinel in the child's `GLOBAL_WRITES` list for a dynamic `globalThis[key]` write.
+pub const GLOBAL_WRITE_ANY: &str = "*";
+pub const MAX_GLOBALS: usize = 1024;
+pub const MAX_GLOBAL_NAME: usize = 256;
+pub const MAX_GLOBAL_VALUE: usize = 1 << 20;
+/// Total serialized globals payload cap, so the HI frame never stalls the handshake.
+pub const MAX_GLOBALS_TOTAL: usize = 4 << 20;
+/// Max frame body (excluding the 4-byte length prefix); matches `makeDecoder`.
+pub const MAX_FRAME_BODY: usize = 64 << 20;
+
 /// Error message cap (UTF-8 bytes); longer messages are truncated on a char boundary so a stray payload cannot bloat it
 pub const ERR_MSG_MAX: usize = 512;
+
+/// One read-only global variable pushed by the parent during HI negotiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadonlyGlobal {
+    pub name: String,
+    /// Must be `GLOBAL_RO`; carried explicitly so the child can verify it on the wire.
+    pub ro: u8,
+    pub value: serde_json::Value,
+}
+
+/// Names that must never be installed on `globalThis` (prototype-pollution / reserved globals).
+pub fn valid_global_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_GLOBAL_NAME {
+        return false;
+    }
+    if matches!(name, "__proto__" | "prototype" | "constructor" | "globalThis") {
+        return false;
+    }
+    let b = name.as_bytes();
+    (b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'$')
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
+}
 
 fn cut_msg(msg: &[u8]) -> Vec<u8> {
     if msg.len() <= ERR_MSG_MAX {
@@ -59,13 +100,59 @@ pub struct SigEntry {
     pub ret: String,
 }
 
-/// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena).
+/// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena),
+/// plus optional read-only globals pushed one-way by the parent.
 /// Fails instead of silently truncating any u16 length field or the u16 entry count.
 pub fn build_hi(entries: &[SigEntry]) -> Result<Vec<u8>, String> {
+    build_hi_with_globals(entries, &[])
+}
+
+pub fn build_hi_with_globals(
+    entries: &[SigEntry],
+    globals: &[ReadonlyGlobal],
+) -> Result<Vec<u8>, String> {
     let count = u16::try_from(entries.len()).map_err(|_| "too many methods for HI (max 65535)")?;
-    let mut body = Vec::with_capacity(64);
+    if globals.len() > MAX_GLOBALS {
+        return Err(format!("too many readonly globals for HI (max {MAX_GLOBALS})"));
+    }
+    let mut gparts: Vec<Vec<u8>> = Vec::with_capacity(globals.len());
+    let mut gbytes = 0usize;
+    for g in globals {
+        if g.ro != GLOBAL_RO {
+            return Err(format!("readonly global `{}` must set ro=1", g.name));
+        }
+        if !valid_global_name(&g.name) {
+            return Err(format!("invalid readonly global name: `{}`", g.name));
+        }
+        let n = g.name.as_bytes();
+        let nlen = u16::try_from(n.len()).map_err(|_| format!("readonly global name too long: {}", g.name))?;
+        let v = serde_json::to_vec(&g.value).map_err(|e| format!("readonly global `{}`: {e}", g.name))?;
+        if v.len() > MAX_GLOBAL_VALUE {
+            return Err(format!(
+                "readonly global `{}` value too large ({} > {MAX_GLOBAL_VALUE} bytes)",
+                g.name,
+                v.len()
+            ));
+        }
+        gbytes += v.len();
+        if gbytes > MAX_GLOBALS_TOTAL {
+            return Err(format!("readonly globals total exceeds {MAX_GLOBALS_TOTAL} bytes"));
+        }
+        let vlen = u32::try_from(v.len()).map_err(|_| "readonly global value too large")?;
+        let mut item = Vec::with_capacity(2 + n.len() + 1 + 4 + v.len());
+        item.extend_from_slice(&nlen.to_le_bytes());
+        item.extend_from_slice(n);
+        item.push(g.ro);
+        item.extend_from_slice(&vlen.to_le_bytes());
+        item.extend_from_slice(&v);
+        gparts.push(item);
+    }
+    let mut body = Vec::with_capacity(64 + gbytes);
     body.extend_from_slice(&[0u8; HEAD]);
     body[0] = KIND_HI;
+    if !globals.is_empty() {
+        body[9] = HI_FLAG_GLOBALS;
+    }
     body.extend_from_slice(&count.to_le_bytes());
     for e in entries {
         for part in [&e.name, &e.params, &e.ret] {
@@ -76,14 +163,44 @@ pub fn build_hi(entries: &[SigEntry]) -> Result<Vec<u8>, String> {
             body.extend_from_slice(b);
         }
     }
+    if !globals.is_empty() {
+        let gc = u16::try_from(gparts.len()).map_err(|_| "too many readonly globals for HI")?;
+        body.extend_from_slice(&gc.to_le_bytes());
+        for item in gparts {
+            body.extend_from_slice(&item);
+        }
+    }
+    if body.len() > MAX_FRAME_BODY {
+        return Err(format!("HI frame too large ({} > {MAX_FRAME_BODY} bytes)", body.len()));
+    }
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
 }
 
+/// Parent-side HI parse: globals are one-way parent -> child, so a child that sends HI_FLAG_GLOBALS
+/// is rejected instead of silently ignored.
 pub fn parse_hi(body: &[u8]) -> Option<Vec<SigEntry>> {
+    parse_hi_with_globals(body, false).map(|(entries, _)| entries)
+}
+
+/// Parse a HI body. `allow_globals=true` is for the child (or protocol tests); returns
+/// `(method entries, read-only globals)`. Fail-closes on unknown flags, truncation,
+/// invalid UTF-8/JSON, non-readonly `ro`, or trailing bytes.
+pub fn parse_hi_with_globals(
+    body: &[u8],
+    allow_globals: bool,
+) -> Option<(Vec<SigEntry>, Vec<ReadonlyGlobal>)> {
     if body.len() < HEAD + 2 {
+        return None;
+    }
+    let flags = body[9];
+    if flags & !HI_FLAG_GLOBALS != 0 {
+        return None;
+    }
+    let has_globals = flags & HI_FLAG_GLOBALS != 0;
+    if has_globals && !allow_globals {
         return None;
     }
     let n = u16::from_le_bytes([body[HEAD], body[HEAD + 1]]) as usize;
@@ -102,7 +219,49 @@ pub fn parse_hi(body: &[u8]) -> Option<Vec<SigEntry>> {
         let ret = take(&mut o)?;
         out.push(SigEntry { name, params, ret });
     }
-    Some(out)
+    let globals = if has_globals {
+        if o + 2 > body.len() {
+            return None;
+        }
+        let gn = u16::from_le_bytes([body[o], body[o + 1]]) as usize;
+        o += 2;
+        if gn > MAX_GLOBALS {
+            return None;
+        }
+        let mut g = Vec::with_capacity(gn);
+        let mut total = 0usize;
+        for _ in 0..gn {
+            let name = take(&mut o)?;
+            if !valid_global_name(&name) {
+                return None;
+            }
+            let ro = *body.get(o)?;
+            if ro != GLOBAL_RO {
+                return None;
+            }
+            o += 1;
+            let vlen = u32::from_le_bytes(body.get(o..o + 4)?.try_into().ok()?) as usize;
+            o += 4;
+            if vlen > MAX_GLOBAL_VALUE {
+                return None;
+            }
+            let raw = body.get(o..o + vlen)?;
+            o += vlen;
+            total += vlen;
+            if total > MAX_GLOBALS_TOTAL {
+                return None;
+            }
+            let value = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+            g.push(ReadonlyGlobal { name, ro, value });
+        }
+        g
+    } else {
+        Vec::new()
+    };
+    if o != body.len() {
+        return None;
+    }
+    Some((out, globals))
 }
 
 pub struct Hdr {
@@ -252,5 +411,45 @@ mod tests {
         let frame = build_hi(&entries).unwrap();
         let back = parse_hi(&frame[4..]).unwrap();
         assert_eq!(back, entries);
+    }
+
+    fn g(name: &str, value: serde_json::Value) -> ReadonlyGlobal {
+        ReadonlyGlobal { name: name.into(), ro: GLOBAL_RO, value }
+    }
+
+    #[test]
+    fn hi_roundtrip_readonly_globals_and_one_way_enforcement() {
+        let entries = vec![sig("api.add")];
+        let globals = vec![
+            g("CONFIG", serde_json::json!({ "env": "prod", "retries": 3, "list": [1, true, null] })),
+            g("$label", serde_json::json!("中文值")),
+        ];
+        let frame = build_hi_with_globals(&entries, &globals).unwrap();
+        let body = &frame[4..];
+        assert_eq!(body[9], HI_FLAG_GLOBALS);
+        // Parent parse rejects globals pushed by the child (one-way only).
+        assert!(parse_hi(body).is_none());
+        let back = parse_hi_with_globals(body, true).unwrap();
+        assert_eq!(back, (entries, globals));
+    }
+
+    #[test]
+    fn hi_rejects_non_readonly_or_invalid_globals() {
+        let mut bad = g("X", serde_json::json!(1));
+        bad.ro = 0;
+        assert!(build_hi_with_globals(&[], &[bad]).is_err());
+        for name in ["", "__proto__", "prototype", "constructor", "globalThis", "1bad", "a-b", &"a".repeat(257)] {
+            assert!(!valid_global_name(name), "{name}");
+            assert!(build_hi_with_globals(&[], &[g(name, serde_json::json!(1))]).is_err());
+        }
+        // Trailing garbage and an oversized value must fail-close on parse.
+        let frame = build_hi_with_globals(&[], &[g("X", serde_json::json!(1))]).unwrap();
+        let mut body = frame[4..].to_vec();
+        body.push(0);
+        assert!(parse_hi_with_globals(&body, true).is_none());
+        let mut body = frame[4..].to_vec();
+        let vpos = body.len() - 1;
+        body[vpos] = b'"'; // invalid JSON
+        assert!(parse_hi_with_globals(&body, true).is_none());
     }
 }

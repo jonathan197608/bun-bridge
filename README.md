@@ -148,6 +148,19 @@ The Rust side implements it like any other method (`peer.register("hostLog", "s"
 - a bare call is resolved by name with no prefix, so the Rust method name must equal the identifier used in the source;
 - `Artifact::host_calls` exposes the collected list, sorted and deduplicated, for build scripts that want to assert on it.
 
+### Read-only globals pushed by the parent
+
+During HI negotiation the parent can push JSON values one-way as read-only globals in the child:
+
+```rust
+let cfg = bun_bridge::BridgeConfig::default()
+    .readonly_global("DEMO_CONFIG", serde_json::json!({ "mode": "prod" }));
+let bridge = bun_bridge::Bridge::start_with_setup(cfg, |peer| { /* register ... */ }).await?;
+// or peer.set_readonly_global(name, value) before HI
+```
+
+The build scans the child's JS/TS sources with oxc semantic scopes and emits every free-global write (`GLOBAL_WRITES`, with source locations; local shadowing is ignored). At HI the child checks the `ro=1` flag, rejects any overlap with `GLOBAL_WRITES` (including dynamic `globalThis[key]` writes), installs each value as a non-writable, non-configurable `globalThis` property, and verifies the descriptor plus a write probe. Any violation logs `[rpc] fatal` and exits so the parent fails fast.
+
 ### Host calls look synchronous
 
 A host call is a cross-process round trip, so at runtime it is a `Promise`. The build removes that difference instead of pushing it onto business code: the scanned tree is mirrored into `OUT_DIR/src`, and on the mirror

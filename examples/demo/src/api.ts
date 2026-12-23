@@ -55,3 +55,11 @@ export function askHostSync(msg: string): string {
   const r = hostLog(msg);
   return String(r);
 }
+
+// Read-only global pushed one-way by the parent during HI and installed as a non-writable
+// property on globalThis in the child. `declare` is a type-only declaration (no runtime binding).
+declare const DEMO_CONFIG: { mode: string; retries: number };
+
+export function readConfig(): string {
+  return `${DEMO_CONFIG.mode}:${DEMO_CONFIG.retries}`;
+}

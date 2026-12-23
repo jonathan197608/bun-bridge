@@ -7,16 +7,27 @@
 //    2  mi     u16   method index
 //    4  id     u32   call id (parent odd, child even); ACK uses 0
 //    8  rkind  u8    RES only: 0=none 1=s 2=j 3=b 4=err
-//    9..12 reserved (0)
+//    9       flags HI only: bit 0 = HI_FLAG_GLOBALS (read-only globals appended below)
+//    10..15 reserved (0)
 //
 //  REQ/NOTI body: vals[8*nargs] right after the header, types[nargs] at the end of the frame
 //  RES    body: slot u32 | len u32 | mlen u16 | pad u16 | msg[mlen]
 //  ACK    body: n u32 | slot u32 * n
-//  HI     body: count u16 | count * (nlen u16|name|plen u16|params|rlen u16|ret)   <- swap method tables at startup
+//  HI     body: count u16 | count * (nlen u16|name|plen u16|params|rlen u16|ret)
+//               [if HI_FLAG_GLOBALS] gcount u16 | gcount * (nlen u16|name|ro u8|vlen u32|json)
+//  Globals are strictly parent -> child (one-way), and `ro` must be 1.
 export const KIND = { REQ: 1, RES: 2, NOTI: 3, ACK: 4, HI: 5 } as const;
 export const RT = { NONE: 0, S: 1, J: 2, B: 3, ERR: 4 } as const;
 export const AT = { S: 0, Y: 1, N: 2, B: 3, Z: 4 } as const;
 export const HEAD = 16;
+export const HI_FLAG_GLOBALS = 0x01;
+export const GLOBAL_RO = 1;
+/** Sentinel in `globalWrites` for an unresolvable dynamic `globalThis[key]` write */
+export const GLOBAL_WRITE_ANY = "*";
+export const MAX_GLOBALS = 1024;
+export const MAX_GLOBAL_NAME = 256;
+export const MAX_GLOBAL_VALUE = 1 << 20;
+export const MAX_GLOBALS_TOTAL = 4 << 20;
 /** Error message cap (UTF-8 bytes); longer text is truncated on a char boundary so a stray payload cannot bloat it */
 export const ERR_MSG_MAX = 512;
 
@@ -148,11 +159,49 @@ export interface SigEntry {
   ret: string;
 }
 
-/** HI: ship the whole local method table (names are short, so inline them instead of using the arena) */
-export function encHi(entries: SigEntry[]): Uint8Array {
+/** One read-only global variable pushed by the parent during HI negotiation. */
+export interface ReadonlyGlobal {
+  name: string;
+  /** Must be GLOBAL_RO; carried explicitly so the child can verify it on the wire. */
+  ro: number;
+  value: any;
+}
+
+export interface HiPayload {
+  entries: SigEntry[];
+  globals: ReadonlyGlobal[];
+}
+
+const GLOBAL_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+export function validGlobalName(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= MAX_GLOBAL_NAME &&
+    name !== "__proto__" &&
+    name !== "prototype" &&
+    name !== "constructor" &&
+    name !== "globalThis" &&
+    GLOBAL_NAME_RE.test(name)
+  );
+}
+
+function assertFiniteJson(v: any): void {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error("non-finite number in readonly global");
+  } else if (Array.isArray(v)) {
+    for (const x of v) assertFiniteJson(x);
+  } else if (v && typeof v === "object") {
+    for (const k of Object.keys(v)) assertFiniteJson(v[k]);
+  }
+}
+
+/** HI: ship the whole local method table plus optional parent -> child read-only globals. */
+export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint8Array {
   if (entries.length > 65535) throw new Error(`too many methods for HI (${entries.length}, max 65535)`);
+  if (globals.length > MAX_GLOBALS) throw new Error(`too many readonly globals for HI (max ${MAX_GLOBALS})`);
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
+  const gparts: Uint8Array[] = [];
   let total = 4 + HEAD + 2;
   for (const e of entries) {
     const n = enc.encode(e.name);
@@ -173,26 +222,65 @@ export function encHi(entries: SigEntry[]): Uint8Array {
     parts.push(item);
     total += item.length;
   }
+  let gtotal = 0;
+  for (const g of globals) {
+    if (g.ro !== GLOBAL_RO) throw new Error(`readonly global \`${g.name}\` must set ro=1`);
+    if (!validGlobalName(g.name)) throw new Error(`invalid readonly global name: \`${g.name}\``);
+    const n = enc.encode(g.name);
+    const nlen = n.length;
+    assertFiniteJson(g.value);
+    const json = JSON.stringify(g.value);
+    if (json === undefined) throw new Error(`non-serializable readonly global: \`${g.name}\``);
+    const v = enc.encode(json);
+    if (v.length > MAX_GLOBAL_VALUE) {
+      throw new Error(`readonly global \`${g.name}\` value too large (${v.length} > ${MAX_GLOBAL_VALUE} bytes)`);
+    }
+    gtotal += v.length;
+    if (gtotal > MAX_GLOBALS_TOTAL) throw new Error(`readonly globals total exceeds ${MAX_GLOBALS_TOTAL} bytes`);
+    const item = new Uint8Array(2 + nlen + 1 + 4 + v.length);
+    const iv = new DataView(item.buffer);
+    iv.setUint16(0, nlen, true);
+    item.set(n, 2);
+    item[2 + nlen] = g.ro;
+    iv.setUint32(3 + nlen, v.length, true);
+    item.set(v, 7 + nlen);
+    gparts.push(item);
+    total += item.length;
+  }
+  if (globals.length) total += 2;
   const out = new Uint8Array(total);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, total - 4, true);
   out[4] = KIND.HI;
+  if (globals.length) out[4 + 9] = HI_FLAG_GLOBALS;
   dv.setUint16(4 + HEAD, entries.length, true);
   let o = 4 + HEAD + 2;
   for (const part of parts) {
     out.set(part, o);
     o += part.length;
   }
+  if (globals.length) {
+    dv.setUint16(o, globals.length, true);
+    o += 2;
+    for (const part of gparts) {
+      out.set(part, o);
+      o += part.length;
+    }
+  }
   return out;
 }
 
-/** Parse a HI body; throws on truncation or invalid UTF-8, matching Rust's parse_hi fail-close. */
-export function readHi(body: Uint8Array): SigEntry[] {
+/** Parse a HI body; throws on unknown flags, truncation, invalid UTF-8/JSON or non-readonly globals. */
+export function readHi(body: Uint8Array): HiPayload {
   if (body.byteLength < HEAD + 2) throw new Error("truncated hi frame");
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const flags = body[9];
+  if (flags & ~HI_FLAG_GLOBALS) throw new Error("unknown hi flags");
+  const hasGlobals = (flags & HI_FLAG_GLOBALS) !== 0;
   const n = dv.getUint16(HEAD, true);
   const dec = new TextDecoder("utf-8", { fatal: true });
-  const out: SigEntry[] = [];
+  const entries: SigEntry[] = [];
+  const globals: ReadonlyGlobal[] = [];
   let o = HEAD + 2;
   const take = (): string => {
     if (o + 2 > body.byteLength) throw new Error("truncated hi frame");
@@ -204,9 +292,39 @@ export function readHi(body: Uint8Array): SigEntry[] {
     return s;
   };
   for (let i = 0; i < n; i++) {
-    out.push({ name: take(), params: take(), ret: take() });
+    entries.push({ name: take(), params: take(), ret: take() });
   }
-  return out;
+  if (hasGlobals) {
+    if (o + 2 > body.byteLength) throw new Error("truncated hi frame");
+    const gn = dv.getUint16(o, true);
+    o += 2;
+    if (gn > MAX_GLOBALS) throw new Error("too many readonly globals for HI");
+    let gtotal = 0;
+    for (let i = 0; i < gn; i++) {
+      const name = take();
+      if (!validGlobalName(name)) throw new Error(`invalid readonly global name: \`${name}\``);
+      if (o + 1 + 4 > body.byteLength) throw new Error("truncated hi frame");
+      const ro = body[o++];
+      if (ro !== GLOBAL_RO) throw new Error(`readonly global \`${name}\` is not marked read-only`);
+      const vlen = dv.getUint32(o, true);
+      o += 4;
+      if (vlen > MAX_GLOBAL_VALUE) throw new Error(`readonly global \`${name}\` value too large`);
+      if (o + vlen > body.byteLength) throw new Error("truncated hi frame");
+      gtotal += vlen;
+      if (gtotal > MAX_GLOBALS_TOTAL) throw new Error("readonly globals total too large");
+      let value: any;
+      try {
+        value = JSON.parse(dec.decode(body.subarray(o, o + vlen)));
+      } catch {
+        throw new Error(`invalid JSON in readonly global \`${name}\``);
+      }
+      assertFiniteJson(value);
+      o += vlen;
+      globals.push({ name, ro, value });
+    }
+  }
+  if (o !== body.byteLength) throw new Error("trailing bytes in hi frame");
+  return { entries, globals };
 }
 
 /** Streaming frame decoder: feed chunks, get whole-frame bodies (4-byte length prefix stripped) */

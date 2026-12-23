@@ -1,5 +1,6 @@
 //! Emit the child entry TS: register every scanned export on the endpoint.
 
+use crate::globals::GlobalWrite;
 use crate::scan::FnSig;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -14,6 +15,7 @@ pub fn emit_entry(
     entry_files: &[std::path::PathBuf],
     fns: &[(usize, FnSig)],
     host_calls: &[String],
+    global_writes: &[GlobalWrite],
 ) -> std::io::Result<std::path::PathBuf> {
     let mut s = String::with_capacity(4096);
     s.push_str(
@@ -48,10 +50,29 @@ pub fn emit_entry(
         .collect::<Vec<_>>()
         .join(", ");
     let _ = writeln!(s, "const HOST_CALLS: string[] = [{host_list}];");
+    let mut writes = String::from("[");
+    for (i, w) in global_writes.iter().enumerate() {
+        if i > 0 {
+            writes.push_str(", ");
+        }
+        let _ = write!(
+            writes,
+            "{{ name: {}, file: {}, line: {}, column: {} }}",
+            json_str(&w.name),
+            json_str(&w.file),
+            w.line,
+            w.column
+        );
+    }
+    writes.push(']');
+    let _ = writeln!(
+        s,
+        "const GLOBAL_WRITES: Array<{{ name: string; file: string; line: number; column: number }}> = {writes};"
+    );
     s.push_str(
         "const ep = new RpcEndpoint(\n\
          \x20 { write: (b) => Bun.stdout.write(b) },\n\
-         \x20 { name: \"bun-child\", shm: arena, idStart: 2, defaultTimeoutMs: TIMEOUT_MS, expects: HOST_CALLS },\n\
+         \x20 { name: \"bun-child\", shm: arena, idStart: 2, defaultTimeoutMs: TIMEOUT_MS, expects: HOST_CALLS, globalWrites: GLOBAL_WRITES },\n\
          );\n\
          // Free calls the host implements (not JS/Bun built-ins, not local): route them over the bridge.\n\
          // Never overwrite an existing global: a name already defined by user code or a library\n\
@@ -108,7 +129,7 @@ pub fn emit_entry(
          await ep.run(Bun.stdin.stream());\n\
          await ep.flush(); // never truncate queued ACKs/responses with process.exit\n\
          log(\"read loop ended\");\n\
-         process.exit(0);\n",
+         process.exit(ep.fatal ? 1 : 0);\n",
     );
 
     let path = out.join("entry.ts");

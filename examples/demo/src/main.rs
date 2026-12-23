@@ -5,38 +5,47 @@
 
 use std::time::Duration;
 
-use bun_bridge::{handler, Bridge, Out};
+use bun_bridge::{handler, Bridge, BridgeConfig, Out};
 use serde_json::{json, Value};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Startup: shm defaults to 128 MiB x 12 slots, enough for 100 MB strings at some concurrency
-    let bridge = Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
-        // Names must not clash with the child (hard rule); the child owns add/upper/..., so this one is log
-        // Implements a bare call made by the child (api.ts calls `hostLog` without declaring it);
-        // the build classifies it as host-implemented and the child checks it at negotiation
-        peer.register(
-            "hostLog",
-            "s",
-            "s",
-            handler(|(msg,): (String,), _peer| async move {
-                Ok(Out::Val(json!(format!("host saw {} bytes", msg.len()))))
-            }),
-        ).expect("register hostLog");
-        peer.register(
-            "log",
-            "s",
-            "s",
-            handler(|(msg,): (String,), _peer| async move {
-                println!("[parent] child said: {msg}");
-                Ok(Out::Val(json!(format!("ack({})", msg.len()))))
-            }),
-        ).expect("register log");
-    })
+    let bridge = Bridge::start_with_setup(
+        BridgeConfig::default()
+            .child(bun_bridge::child!())
+            .readonly_global("DEMO_CONFIG", json!({ "mode": "prod", "retries": 3 })),
+        |peer| {
+            // Names must not clash with the child (hard rule); the child owns add/upper/..., so this one is log
+            // Implements a bare call made by the child (api.ts calls `hostLog` without declaring it);
+            // the build classifies it as host-implemented and the child checks it at negotiation
+            peer.register(
+                "hostLog",
+                "s",
+                "s",
+                handler(|(msg,): (String,), _peer| async move {
+                    Ok(Out::Val(json!(format!("host saw {} bytes", msg.len()))))
+                }),
+            )
+            .expect("register hostLog");
+            peer.register(
+                "log",
+                "s",
+                "s",
+                handler(|(msg,): (String,), _peer| async move {
+                    println!("[parent] child said: {msg}");
+                    Ok(Out::Val(json!(format!("ack({})", msg.len()))))
+                }),
+            )
+            .expect("register log");
+        },
+    )
     .await?;
 
     bridge.wait_ready().await?;
     println!("method table (union, index = mi): {:?}", bridge.method_table());
+    let cfg = bridge.call("api.readConfig", json!([])).await?;
+    println!("readonly global = {cfg}");
 
     // 2. Call the child with scalar args
     let n = bridge.call("api.add", json!([1, 2])).await?;

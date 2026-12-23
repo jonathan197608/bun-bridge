@@ -10,6 +10,8 @@
 //   - Slot frees go out at once as a bare ack frame {"f":[..]}; when idle they can also ride on the next outgoing frame.
 import {
   AT,
+  GLOBAL_RO,
+  GLOBAL_WRITE_ANY,
   HEAD,
   KIND,
   RT,
@@ -22,6 +24,9 @@ import {
   readHdr,
   readHi,
   readRes,
+  validGlobalName,
+  type HiPayload,
+  type ReadonlyGlobal,
   type SigEntry,
 } from "./wire";
 import type { ShmArena } from "./shm";
@@ -64,6 +69,14 @@ export class RpcError extends Error {
 
 const isThenable = (x: any): x is Promise<any> => x && typeof x.then === "function";
 
+/** A free-global write found in the child's JS/TS sources by the build-time scanner */
+export interface GlobalWriteSite {
+  name: string;
+  file: string;
+  line: number;
+  column: number;
+}
+
 export interface RpcOptions {
   name?: string;
   defaultTimeoutMs?: number;
@@ -79,6 +92,8 @@ export interface RpcOptions {
    * built-ins and not declared locally). Checked once against the peer table after HI.
    */
   expects?: string[];
+  /** Free-global writes collected from child sources at build time; checked against parent-pushed readonly globals */
+  globalWrites?: GlobalWriteSite[];
 }
 
 export class RpcEndpoint {
@@ -120,6 +135,10 @@ export class RpcEndpoint {
   private slotWaiters: Array<(ok: boolean) => void> = [];
   /** Count of waits caused by slot exhaustion (diagnostics) */
   public slotWaits = 0;
+  /** True when the channel was closed by a protocol / verification failure (vs. normal peer EOF) */
+  public fatal = false;
+  /** Cancels the read loop when the endpoint closes early, so fail-close terminates the child */
+  private abortRead: (() => void) | null = null;
 
   constructor(
     private sink: Sink,
@@ -181,13 +200,76 @@ export class RpcEndpoint {
     });
   }
 
-  /** Peer method table received: build the union and verify signatures */
-  private onHi(peer: SigEntry[]) {
+  /** Install parent-pushed read-only globals, failing closed on any static reassignment in child sources. */
+  private installReadonlyGlobals(globals: ReadonlyGlobal[]) {
+    const writes = this.opts.globalWrites ?? [];
+    const seen = new Set<string>();
+    const installed: string[] = [];
+    try {
+      for (const g of globals) {
+        if (!validGlobalName(g.name)) throw new Error(`invalid readonly global name: \`${g.name}\``);
+        if (g.ro !== GLOBAL_RO) throw new Error(`readonly global \`${g.name}\` is not marked read-only`);
+        if (seen.has(g.name)) throw new Error(`duplicate readonly global: \`${g.name}\``);
+        seen.add(g.name);
+        const hit = writes.find((w) => w.name === g.name || w.name === GLOBAL_WRITE_ANY);
+        if (hit) {
+          const where = hit.name === GLOBAL_WRITE_ANY
+            ? "dynamic globalThis write"
+            : `${hit.file}:${hit.line}:${hit.column}`;
+          throw new Error(`readonly global \`${g.name}\` is reassigned in child source at ${where}`);
+        }
+        if (Object.prototype.hasOwnProperty.call(globalThis, g.name)) {
+          throw new Error(`readonly global \`${g.name}\` already defined in child`);
+        }
+      }
+      for (const g of globals) {
+        Object.defineProperty(globalThis, g.name, {
+          value: g.value,
+          writable: false,
+          configurable: false,
+          enumerable: true,
+        });
+        installed.push(g.name);
+        const desc = Object.getOwnPropertyDescriptor(globalThis, g.name);
+        if (
+          !desc ||
+          desc.writable !== false ||
+          desc.configurable !== false ||
+          desc.enumerable !== true ||
+          !Object.is(desc.value, g.value)
+        ) {
+          throw new Error(`readonly global \`${g.name}\` failed descriptor verification`);
+        }
+        // Strict-mode write probe: an actually writable/replaceable global would change the value.
+        try {
+          (globalThis as any)[g.name] = Symbol("readonly-probe");
+        } catch {}
+        if (!Object.is((globalThis as any)[g.name], g.value)) {
+          throw new Error(`readonly global \`${g.name}\` failed read-only verification`);
+        }
+      }
+      if (globals.length) {
+        console.error(`[rpc] installed ${globals.length} readonly global(s): ${globals.map((g) => g.name).join(", ")}`);
+      }
+    } catch (e) {
+      for (const name of installed) delete (globalThis as any)[name];
+      throw e;
+    }
+  }
+
+  /** Peer method table received: build the union, install read-only globals and verify signatures */
+  private onHi(peer: SigEntry[], globals: ReadonlyGlobal[]) {
     const mine = this.localTable;
     // Hard rule: a name belongs to exactly one side. A duplicate means ambiguous ownership, so fail instead of picking one.
     const dup = mine.find((m) => peer.some((e) => e.name === m.name));
     if (dup) {
       this.close(new RpcError(`duplicate method: ${dup.name} implemented on both sides`));
+      return;
+    }
+    try {
+      this.installReadonlyGlobals(globals);
+    } catch (e: any) {
+      this.close(new RpcError(`readonly global check failed: ${e?.message ?? e}`));
       return;
     }
     const { table, idx } = buildIndex(mine, peer);
@@ -214,17 +296,22 @@ export class RpcEndpoint {
       if (!this.closed) this.onFrame(body);
     });
     const reader = stream.getReader();
+    this.abortRead = () => {
+      void reader.cancel().catch(() => {});
+    };
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || this.closed) break;
         if (value?.length) decode(value);
       }
     } catch (e) {
       this.close(new RpcError(`protocol error: ${(e as Error).message}`));
       return;
+    } finally {
+      this.abortRead = null;
     }
-    this.close(new RpcError("channel closed (peer EOF)"));
+    this.close(new RpcError("channel closed (peer EOF)"), false);
   }
 
   // ---------------- receive ----------------
@@ -243,14 +330,14 @@ export class RpcEndpoint {
         this.close(new RpcError("duplicate HI frame after negotiation"));
         return;
       }
-      let peer: SigEntry[];
+      let hi: HiPayload;
       try {
-        peer = readHi(body);
+        hi = readHi(body);
       } catch (e: any) {
         this.close(new RpcError(`bad hi frame: ${e?.message ?? e}`));
         return;
       }
-      this.onHi(peer);
+      this.onHi(hi.entries, hi.globals);
       return;
     }
     if (h.kind === KIND.ACK) {
@@ -827,9 +914,11 @@ export class RpcEndpoint {
     }
   }
 
-  private close(err: Error) {
+  private close(err: Error, fatal = true) {
     if (this.closed) return;
     this.closed = true;
+    this.fatal = fatal;
+    if (fatal) console.error(`[rpc] fatal: ${err.message}`);
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.settle(() => p.rej(err));
@@ -840,6 +929,8 @@ export class RpcEndpoint {
     for (const w of this.readyWaiters.splice(0)) w(false);
     // Wake slot waiters immediately instead of leaving them until slotWaitMs expires.
     for (const w of this.slotWaiters.splice(0)) w(false);
+    // A fatal failure must not leave run() waiting for the peer's next frame / EOF.
+    if (fatal) this.abortRead?.();
   }
 
   get stats() {
