@@ -1,0 +1,271 @@
+//! Regression tests for audit findings (handshake EOF, slot ACKs, shm safety, registration, ordering, lifecycle).
+
+use bun_bridge::{handler, methods, rpc::Peer, shm::Shm, wire};
+use serde_json::json;
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_eof_ends_handshake_immediately() {
+    let script = "/tmp/bb-regress-eof.sh";
+    std::fs::write(script, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = bun_bridge::BridgeConfig::default();
+    cfg.child = script.into();
+    cfg.shm_path = Some("/tmp/bb-regress-eof.shm".into());
+    cfg.timeout = Duration::from_secs(10);
+    let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
+
+    let t = Instant::now();
+    let err = bridge.wait_ready().await.unwrap_err();
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "handshake waited {:?} on immediate EOF",
+        t.elapsed()
+    );
+    assert!(err.message.contains("channel closed"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn decode_error_acks_every_claimed_slot() {
+    let path = "/tmp/bb-regress-decode.shm";
+    let shm = Arc::new(Shm::create(path, 1024, 8).unwrap());
+    // Parent's peer region starts at HEAD + slot_count * slot_size
+    let peer_off = 64 + 8 * 1024;
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.write_at(&[0xff, 0xfe], peer_off as u64).unwrap();
+    drop(f);
+
+    let (peer, mut rx) = Peer::new("rust-parent", 16, Some(shm.clone()), 1);
+    // One AT_S arg (slot 0, len 2) + one AT_Y arg (slot 1, len 3)
+    let mut vals = vec![0u8; 16];
+    vals[0..4].copy_from_slice(&0u32.to_le_bytes()); // AT_S slot 0
+    vals[4..8].copy_from_slice(&2u32.to_le_bytes());
+    vals[8..12].copy_from_slice(&1u32.to_le_bytes()); // AT_Y slot 1
+    vals[12..16].copy_from_slice(&3u32.to_le_bytes());
+    let frame = wire::build_call(wire::KIND_REQ, 0, 1, &[wire::AT_S, wire::AT_Y], &vals).unwrap();
+    peer.dispatch(frame[4..].to_vec());
+
+    // FreeQ pushes ACKs from a spawned task; give it a moment to drain.
+    let mut acked = Vec::new();
+    for _ in 0..40 {
+        while let Ok(f) = rx.try_recv() {
+            if f[4] == wire::KIND_ACK {
+                acked.extend(wire::parse_ack(&f[4..]));
+            }
+        }
+        if !acked.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    acked.sort_unstable();
+    assert_eq!(acked, vec![0, 1], "decode error must ACK both claimed slots");
+}
+
+#[cfg(unix)]
+#[test]
+fn shm_create_uses_0600_and_rejects_symlink() {
+    let p = "/tmp/bb-regress-perm.shm";
+    let _ = std::fs::remove_file(p);
+    let shm = Shm::create(p, 1024, 8).unwrap();
+    drop(shm);
+    #[cfg(target_os = "macos")]
+    let mode = std::os::macos::fs::MetadataExt::st_mode(&std::fs::metadata(p).unwrap()) & 0o777;
+    #[cfg(target_os = "linux")]
+    let mode = std::os::linux::fs::MetadataExt::st_mode(&std::fs::metadata(p).unwrap()) & 0o777;
+    assert_eq!(mode, 0o600, "shm must not be group/world readable");
+
+    let link = "/tmp/bb-regress-link.shm";
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(p, link).unwrap();
+    assert!(Shm::create(link, 1024, 8).is_err(), "create must not follow symlinks");
+    assert!(Shm::open(link).is_err(), "open must not follow symlinks");
+    let _ = std::fs::remove_file(link);
+    let _ = std::fs::remove_file(p);
+}
+
+#[cfg(unix)]
+#[test]
+fn shm_open_validates_header_and_layout() {
+    let p = "/tmp/bb-regress-bad.shm";
+    std::fs::write(p, b"RSHM").unwrap();
+    assert!(Shm::open(p).is_err(), "4-byte file must not panic");
+
+    // Valid magic + version, but absurd slot_count and mismatched region lengths
+    let mut buf = vec![0u8; 128];
+    buf[0..4].copy_from_slice(b"RSHM");
+    buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&1024u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    std::fs::write(p, &buf).unwrap();
+    match Shm::open(p) {
+        Ok(_) => panic!("corrupt header must be rejected"),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+    }
+    let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn parse_ack_caps_capacity_by_frame_length() {
+    let mut body = vec![0u8; 20];
+    body[0] = wire::KIND_ACK;
+    body[16..20].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    let v = wire::parse_ack(&body);
+    assert!(v.is_empty());
+    assert!(v.capacity() <= 1, "capacity={}", v.capacity());
+}
+
+fn dummy_handler() -> bun_bridge::Handler {
+    handler(|_: serde_json::Value, _| async move { Ok(bun_bridge::Out::Val(json!(null))) })
+}
+
+fn hi_with_m() -> Vec<u8> {
+    wire::build_hi(&[wire::SigEntry { name: "m".into(), params: "".into(), ret: "j".into() }]).unwrap()
+}
+
+#[tokio::test]
+async fn register_after_hi_and_invalid_signatures_fail() {
+    let (peer, _rx) = Peer::new("rust-parent", 16, None, 1);
+    assert!(peer.register("ok", "sn", "j", dummy_handler()).is_ok());
+    assert!(peer.register("", "", "j", dummy_handler()).is_err());
+    assert!(peer.register(&"x".repeat(4097), "", "j", dummy_handler()).is_err());
+    assert!(peer.register("bad-p", "x", "j", dummy_handler()).is_err());
+    assert!(peer.register("bad-r", "", "x", dummy_handler()).is_err());
+    peer.start();
+    let err = peer.register("late", "", "j", dummy_handler()).unwrap_err();
+    assert!(err.message.contains("after HI"), "{err}");
+}
+
+#[test]
+fn method_order_matches_js_utf16_sort() {
+    let entries = vec![
+        wire::SigEntry { name: "😀.f".into(), params: "".into(), ret: "j".into() },
+        wire::SigEntry { name: "＀.f".into(), params: "".into(), ret: "j".into() },
+        wire::SigEntry { name: "A.f".into(), params: "".into(), ret: "j".into() },
+    ];
+    let (table, _) = methods::build_index(&entries, &[]);
+    // JS sort() compares UTF-16 code units: surrogate D83D < FF00, so emoji sorts before U+FF00.
+    assert_eq!(table, vec!["A.f", "😀.f", "＀.f"]);
+}
+
+#[test]
+fn wire_builders_reject_truncation() {
+    let too_long = wire::SigEntry { name: "x".repeat(65536), params: "".into(), ret: "j".into() };
+    assert!(wire::build_hi(&[too_long]).is_err());
+    assert!(wire::build_call(wire::KIND_REQ, 0, 1, &[wire::AT_Z; 256], &[0u8; 2048]).is_err());
+    assert!(wire::build_call(wire::KIND_REQ, 0, 1, &[wire::AT_Z], &[0u8; 4]).is_err());
+    assert!(wire::build_hi(&[]).is_ok());
+}
+
+#[tokio::test]
+async fn blob_ref_validates_index_and_quota_immediately() {
+    let (peer, mut rx) = Peer::new("rust-parent", 16, None, 1);
+    peer.dispatch(hi_with_m()[4..].to_vec());
+    let err = peer.call_blob("m", json!([{"bsend": 3}]), vec![b"a".to_vec()]).await.unwrap_err();
+    assert!(err.message.contains("out of range"), "{err}");
+    let err = peer.call_blob("m", json!([{"bsend": -1}]), vec![]).await.unwrap_err();
+    assert!(err.message.contains("blob_ref"), "{err}");
+    let err = peer
+        .call_blob("m", json!([{"bsend": 0}, {"bsend": 0}]), vec![b"a".to_vec()])
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("once"), "{err}");
+    assert!(rx.try_recv().is_err(), "invalid params must not emit a wire frame");
+}
+
+#[tokio::test]
+async fn blob_quota_exceeded_fails_fast() {
+    let path = "/tmp/bb-regress-quota.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = std::sync::Arc::new(Shm::create(path, 1024, 12).unwrap()); // quota = 5
+    let (peer, _rx) = Peer::new("rust-parent", 16, Some(shm), 1);
+    peer.dispatch(hi_with_m()[4..].to_vec());
+    let params = json!(["a", "b", "c", "d", "e", "f"]);
+    let t = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.call("m", params),
+    )
+    .await
+    .expect("must not wait out the 30s slot_timeout")
+    .unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(1));
+    assert!(err.message.contains("quota"), "{err}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn error_and_none_responses_still_ack_their_slot() {
+    let (peer, mut rx) = Peer::new("rust-parent", 16, None, 1);
+    peer.dispatch(hi_with_m()[4..].to_vec());
+    for rkind in [wire::RT_ERR, wire::RT_NONE] {
+        let call = tokio::spawn({
+            let p = peer.clone();
+            async move { p.call_mi(0, json!([]), Duration::from_secs(2)).await }
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        let id = u32::from_le_bytes(req[8..12].try_into().unwrap());
+        let res = wire::build_res(id, rkind, 7, 0, b"boom");
+        peer.dispatch(res[4..].to_vec());
+        let _ = call.await.unwrap();
+        let mut slots = Vec::new();
+        for _ in 0..40 {
+            while let Ok(f) = rx.try_recv() {
+                if f[4] == wire::KIND_ACK {
+                    slots.extend(wire::parse_ack(&f[4..]));
+                }
+            }
+            if !slots.is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots, vec![7], "rkind={rkind} must ACK its response slot");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn drop_waits_for_graceful_child_exit() {
+    let script = "/tmp/bb-regress-graceful.sh";
+    let flag = "/tmp/bb-regress-graceful.flag";
+    let shm = "/tmp/bb-regress-graceful.shm";
+    let _ = std::fs::remove_file(flag);
+    let _ = std::fs::remove_file(shm);
+    std::fs::write(script, format!("#!/bin/sh\ncat >/dev/null\necho exited > {flag}\n")).unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = bun_bridge::BridgeConfig::default();
+    cfg.child = script.into();
+    cfg.shm_path = Some(shm.into());
+    cfg.shm_slot = 1024;
+    cfg.shm_count = 8;
+    let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
+    drop(bridge);
+    assert!(std::path::Path::new(flag).exists(), "child did not get a clean stdin EOF before kill");
+    let _ = std::fs::remove_file(flag);
+    let _ = std::fs::remove_file(shm);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn drop_kills_stubborn_child_after_grace() {
+    let script = "/tmp/bb-regress-stubborn.sh";
+    let shm = "/tmp/bb-regress-stubborn.shm";
+    let _ = std::fs::remove_file(shm);
+    std::fs::write(script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = bun_bridge::BridgeConfig::default();
+    cfg.child = script.into();
+    cfg.shm_path = Some(shm.into());
+    cfg.shm_slot = 1024;
+    cfg.shm_count = 8;
+    let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
+    let t = Instant::now();
+    drop(bridge);
+    assert!(t.elapsed() >= Duration::from_millis(1500), "left grace period too early: {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5), "kill took too long: {:?}", t.elapsed());
+    let _ = std::fs::remove_file(shm);
+}

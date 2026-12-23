@@ -53,8 +53,14 @@ pub fn emit_entry(
          \x20 { write: (b) => Bun.stdout.write(b) },\n\
          \x20 { name: \"bun-child\", shm: arena, idStart: 2, defaultTimeoutMs: TIMEOUT_MS, expects: HOST_CALLS },\n\
          );\n\
-         // Free calls the host implements (not JS/Bun built-ins, not local): route them over the bridge\n\
+         // Free calls the host implements (not JS/Bun built-ins, not local): route them over the bridge.\n\
+         // Never overwrite an existing global: a name already defined by user code or a library\n\
+         // is not a host call, so warn and leave it alone instead of silently hijacking it.\n\
          for (const n of HOST_CALLS) {\n\
+         \x20 if ((globalThis as any)[n] !== undefined) {\n\
+         \x20   log(\"WARNING: globalThis.\" + n + \" already defined; host shim skipped\");\n\
+         \x20   continue;\n\
+         \x20 }\n\
          \x20 (globalThis as any)[n] = (...a: any[]) => ep.call(n, a);\n\
          }\n\n",
     );

@@ -233,8 +233,20 @@ export class RpcEndpoint {
     const types = body.subarray(typesOff, typesOff + n);
     const dv = new DataView(body.buffer, body.byteOffset);
     const p: any[] = new Array(n);
-    const deferred: number[] = []; // byte args: freed after the handler returns
+    const deferred: number[] = []; // every shm slot in this frame: ACKed on error, byte args on success
     const immediate: number[] = []; // string args: freed as soon as decoding finishes
+    // Claim all shm slots up front so a decode error returns slots of arguments we have not reached.
+    for (let i = 0; i < n; i++) {
+      const t = types[i];
+      if (t === AT.S || t === AT.Y) deferred.push(dv.getUint32(valsOff + 8 * i, true));
+    }
+    const fail = (msg: string) => {
+      if (deferred.length) {
+        this.frees.push(...deferred);
+        this.kickFrees();
+      }
+      this.close(new RpcError(msg));
+    };
     for (let i = 0; i < n; i++) {
       const off = valsOff + 8 * i;
       switch (types[i]) {
@@ -243,7 +255,7 @@ export class RpcEndpoint {
           const len = dv.getUint32(off + 4, true);
           const view = this.shm?.view(slot, len);
           if (!view) {
-            this.close(new RpcError("bad string slot"));
+            fail("bad string slot");
             return;
           }
           p[i] = dec2.decode(view);
@@ -255,11 +267,10 @@ export class RpcEndpoint {
           const len = dv.getUint32(off + 4, true);
           const view = this.shm?.view(slot, len);
           if (!view) {
-            this.close(new RpcError("bad bytes slot"));
+            fail("bad bytes slot");
             return;
           }
           p[i] = view; // zero-copy view, valid for the duration of the handler
-          deferred.push(slot);
           break;
         }
         case AT.N:
@@ -272,11 +283,15 @@ export class RpcEndpoint {
           p[i] = null;
           break;
         default:
-          this.close(new RpcError(`bad arg type ${types[i]}`));
+          fail(`bad arg type ${types[i]}`);
           return;
       }
     }
     if (immediate.length) {
+      for (const s of immediate) {
+        const k = deferred.indexOf(s);
+        if (k >= 0) deferred.splice(k, 1);
+      }
       this.frees.push(...immediate);
       this.kickFrees();
     }
@@ -287,14 +302,18 @@ export class RpcEndpoint {
     this.onNotify({ mi: h.mi, p }, deferred);
   }
 
+  /** Response slots live in the peer region: ACK on every path (errors, RT_NONE, late responses). */
+  private releaseResSlot(r: ReturnType<typeof readRes>) {
+    if (r.slot) {
+      this.frees.push(r.slot);
+      this.kickFrees();
+    }
+  }
+
   private onResponse(id: number, r: ReturnType<typeof readRes>) {
     const p = this.pending.get(id);
     if (!p) {
-      // Response arriving after a timeout: its slots live in the peer region, so ACK them back
-      if (r.slot) {
-        this.frees.push(r.slot);
-        this.kickFrees();
-      }
+      this.releaseResSlot(r);
       return;
     }
     this.pending.delete(id);
@@ -302,15 +321,18 @@ export class RpcEndpoint {
     this.outInflight--;
     if (r.rkind === RT.ERR) {
       p.rej(new RpcError(r.msg || "error"));
+      this.releaseResSlot(r);
       return;
     }
     if (r.rkind === RT.NONE) {
       p.res(null);
+      this.releaseResSlot(r);
       return;
     }
     const view = this.shm?.view(r.slot, r.len);
     if (!view) {
       p.rej(new RpcError("bad response slot"));
+      this.releaseResSlot(r);
       return;
     }
     let v: any;
@@ -326,8 +348,7 @@ export class RpcEndpoint {
     } else {
       v = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
     }
-    this.frees.push(r.slot); // peer-region slot: reclaim via ACK
-    this.kickFrees();
+    this.releaseResSlot(r);
     p.res(v);
   }
 
@@ -500,6 +521,9 @@ export class RpcEndpoint {
       }
     }
     const need = blobs.length;
+    if (need > this.quota()) {
+      return null; // impossible to satisfy: fail now instead of waiting out slotWaitMs
+    }
     const deadline = Date.now() + (this.opts.slotWaitMs ?? 30_000);
     for (;;) {
       this.flushFrees(); // return owed slots first, or the two sides wait on each other
@@ -539,6 +563,7 @@ export class RpcEndpoint {
     blobs: Array<Uint8Array | string>;
   } {
     const n = p.length;
+    if (n > 255) throw new RpcError(`bad params: ${n} arguments exceed the u8 nargs limit (255)`);
     const types = new Uint8Array(n);
     const vals = new Uint8Array(8 * n);
     const dv = new DataView(vals.buffer);
@@ -581,7 +606,14 @@ export class RpcEndpoint {
       if (blobs.length) {
         if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
         const descs = await this.allocSlots(blobs, "req");
-        if (!descs) throw new RpcError("shm slots exhausted: sender waited too long");
+        if (!descs) {
+          const q = this.quota();
+          throw new RpcError(
+            blobs.length > q
+              ? `${blobs.length} string/byte arguments exceed the per-side slot quota of ${q}`
+              : "shm slots exhausted: sender waited too long",
+          );
+        }
         const dv = new DataView(vals.buffer);
         let k = 0;
         for (let i = 0; i < types.length; i++) {

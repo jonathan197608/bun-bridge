@@ -4,13 +4,13 @@
 //! tokio's Stdin/Stdout hops through the blocking pool on every read and write (a oneshot round trip),
 //! adding tens of microseconds per round trip. A pipe is an O(µs) operation; raw fds are enough.
 //!
-//! We also dup2 fd1 onto stderr: any `println!` in user code lands in the log and can never
-//! corrupt the protocol channel.
+//! The child inherits stderr for logs; only fd0/fd1 are pipes for the protocol, so any
+//! `console.log` in child code lands on stderr and can never corrupt the protocol channel.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::rpc::Peer;
 
@@ -46,28 +46,42 @@ pub fn read_body_sync<R: std::io::Read>(r: &mut R) -> std::io::Result<Option<Vec
     Ok(Some(buf))
 }
 
-/// The only writer: batching + raw write, so frames never interleave and syscalls stay few
+/// The only writer: batching + raw write, so frames never interleave and syscalls stay few.
+/// `stop` lets the owner drop the child's stdin promptly on shutdown (EOF -> child exits cleanly).
 pub fn spawn_writer<W: Write + Send + 'static>(
     mut out: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    stop: Arc<Notify>,
 ) -> std::thread::JoinHandle<()> {
+    let handle = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("rpc-writer".into())
         .spawn(move || {
-            let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-            while let Some(first) = rx.blocking_recv() {
-                buf.clear();
-                buf.extend_from_slice(&first);
-                while let Ok(more) = rx.try_recv() {
-                    buf.extend_from_slice(&more);
-                    if buf.len() >= 256 * 1024 {
-                        break; // do not write too much at once; let the peer drain
+            handle.block_on(async move {
+                let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                loop {
+                    let first = tokio::select! {
+                        biased;
+                        _ = stop.notified() => break,
+                        item = rx.recv() => match item {
+                            Some(frame) => frame,
+                            None => break,
+                        },
+                    };
+                    buf.clear();
+                    buf.extend_from_slice(&first);
+                    while let Ok(more) = rx.try_recv() {
+                        buf.extend_from_slice(&more);
+                        if buf.len() >= 256 * 1024 {
+                            break; // do not write too much at once; let the peer drain
+                        }
+                    }
+                    if out.write_all(&buf).is_err() | out.flush().is_err() {
+                        break;
                     }
                 }
-                if out.write_all(&buf).is_err() | out.flush().is_err() {
-                    break;
-                }
-            }
+                // Dropping `out` here closes the pipe we own (the child's stdin).
+            });
         })
         .expect("spawn writer")
 }

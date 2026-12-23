@@ -4,7 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Notify;
 
 use serde_json::Value;
 
@@ -112,10 +114,14 @@ impl From<io::Error> for BridgeError {
     }
 }
 
+/// How long `Drop` waits for the child to exit on its own after stdin EOF before killing it
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
 pub struct Bridge {
     peer: Arc<Peer>,
     child: Child,
     shm_path: Option<PathBuf>,
+    writer_stop: Arc<Notify>,
     _reader: Option<std::thread::JoinHandle<()>>,
     _writer: Option<std::thread::JoinHandle<()>>,
 }
@@ -145,7 +151,7 @@ impl Bridge {
     /// let b = bun_bridge::Bridge::start_with_setup(Default::default(), |peer| {
     ///     peer.register("log", "s", "s", bun_bridge::handler(|(m,): (String,), _| async move {
     ///         Ok(bun_bridge::Out::Val(serde_json::json!(m)))
-    ///     }));
+    ///     })).expect("register log");
     /// })
     /// .await?;
     /// # Ok(()) }
@@ -199,12 +205,17 @@ impl Bridge {
             } else {
                 Stdio::null()
             });
-        #[cfg(unix)]
-        unsafe {
+        #[cfg(target_os = "linux")]
+        {
             use std::os::unix::process::CommandExt;
+            let ppid = unsafe { libc::getpid() };
             // No orphan child, however the parent dies
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            cmd.pre_exec(move || {
+                unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+                // Close the fork/prctl race: parent already gone -> die now
+                if unsafe { libc::getppid() } != ppid {
+                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                }
                 Ok(())
             });
         }
@@ -219,7 +230,8 @@ impl Bridge {
         if let Some(f) = setup {
             f(&peer);
         }
-        let writer = io_blocking::spawn_writer(child_in, out_rx);
+        let writer_stop = Arc::new(Notify::new());
+        let writer = io_blocking::spawn_writer(child_in, out_rx, writer_stop.clone());
         let reader = io_blocking::spawn_reader(peer.clone(), child_out);
         peer.start(); // send HI: each side declares its method table
 
@@ -227,6 +239,7 @@ impl Bridge {
             peer,
             child,
             shm_path: Some(shm_path),
+            writer_stop,
             _reader: Some(reader),
             _writer: Some(writer),
         })
@@ -238,8 +251,9 @@ impl Bridge {
     }
 
     /// Declare a method the Bun side may call. One char per param type (`s y n b z`); `ret` is one of `s j b v`.
-    pub fn register(&self, name: &str, params: &str, ret: &str, h: Handler) {
-        self.peer.register(name, params, ret, h);
+    /// Must be called before HI (`Bridge::start_with_setup`); returns an error if called afterwards.
+    pub fn register(&self, name: &str, params: &str, ret: &str, h: Handler) -> Result<(), RpcErr> {
+        self.peer.register(name, params, ret, h)
     }
 
     /// Call a child method (returns `Out`: `Val(Value)` or `Bytes(Vec<u8>)`)
@@ -294,11 +308,25 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // Close the endpoint first so the reader thread exits, then reap the child, then remove the arena
+        // Quietly close the endpoint and the child's stdin (EOF), let the child exit on its own,
+        // then kill only if it has not exited within EXIT_GRACE; finally remove the arena.
         self.peer.silence();
         self.peer.shutdown_quiet("bridge dropped");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.writer_stop.notify_one();
+        let deadline = Instant::now() + EXIT_GRACE;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         if let Some(p) = self.shm_path.take() {
             let _ = std::fs::remove_file(p);
         }

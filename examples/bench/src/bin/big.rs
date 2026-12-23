@@ -6,7 +6,7 @@ use serde_json::json;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let b = Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
-        peer.register("log", "s", "s", handler(|(m,): (String,), _| async move { Ok(Out::Val(json!(m))) }));
+        peer.register("log", "s", "s", handler(|(m,): (String,), _| async move { Ok(Out::Val(json!(m))) })).expect("register log");
     })
     .await?;
     b.wait_ready().await?;

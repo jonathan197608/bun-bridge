@@ -20,11 +20,13 @@
 //! ```no_run
 //! # use std::sync::Arc;
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-//! let bridge = bun_bridge::Bridge::start().await?;
-//! bridge.register("log", "s", "v", bun_bridge::handler(|msg: String, _| async move {
-//!     eprintln!("child said: {msg}");
-//!     Ok(bun_bridge::Out::Val(serde_json::Value::Null))
-//! }));
+//! // Parent methods must be declared before HI via start_with_setup (register after HI fails).
+//! let bridge = bun_bridge::Bridge::start_with_setup(Default::default(), |peer| {
+//!     peer.register("log", "s", "v", bun_bridge::handler(|msg: String, _| async move {
+//!         eprintln!("child said: {msg}");
+//!         Ok(bun_bridge::Out::Val(serde_json::Value::Null))
+//!     })).expect("register log");
+//! }).await?;
 //! # Ok(()) }
 //! ```
 

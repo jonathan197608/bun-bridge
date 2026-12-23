@@ -63,6 +63,8 @@ export function encCall(
   vals: Uint8Array,
 ): Uint8Array {
   const n = types.length;
+  if (n > 255) throw new Error(`too many arguments (${n}, max 255)`);
+  if (vals.length !== 8 * n) throw new Error(`vals length ${vals.length} != 8 * nargs ${n}`);
   const out = new Uint8Array(4 + HEAD + vals.length + n);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, out.length - 4, true);
@@ -125,8 +127,10 @@ export function readRes(b: Uint8Array) {
 }
 
 export function readAck(b: Uint8Array): Uint32Array {
+  if (b.byteLength < HEAD + 4) return new Uint32Array(0);
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  const n = dv.getUint32(HEAD, true);
+  const max = Math.floor((b.byteLength - (HEAD + 4)) / 4);
+  const n = Math.min(dv.getUint32(HEAD, true), max);
   const arr = new Uint32Array(n);
   for (let i = 0; i < n; i++) arr[i] = dv.getUint32(HEAD + 4 + 4 * i, true);
   return arr;
@@ -143,6 +147,7 @@ export interface SigEntry {
 
 /** HI: ship the whole local method table (names are short, so inline them instead of using the arena) */
 export function encHi(entries: SigEntry[]): Uint8Array {
+  if (entries.length > 65535) throw new Error(`too many methods for HI (${entries.length}, max 65535)`);
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
   let total = 4 + HEAD + 2;
@@ -150,6 +155,9 @@ export function encHi(entries: SigEntry[]): Uint8Array {
     const n = enc.encode(e.name);
     const p = enc.encode(e.params);
     const r = enc.encode(e.ret);
+    if (n.length > 65535 || p.length > 65535 || r.length > 65535) {
+      throw new Error(`HI field too long (max 65535 bytes): ${e.name}`);
+    }
     // Length field is u16: CJK path names cost 3 bytes per char in UTF-8, which a u8 would silently truncate
     const item = new Uint8Array(6 + n.length + p.length + r.length);
     const iv = new DataView(item.buffer);

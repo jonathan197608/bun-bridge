@@ -142,13 +142,17 @@ struct EncodedArgs {
     blobs: Vec<Vec<u8>>,
 }
 
-fn encode_args(params: &Value, mut extra: Vec<Vec<u8>>) -> Result<EncodedArgs, RpcErr> {
+fn encode_args(params: &Value, extra: Vec<Vec<u8>>) -> Result<EncodedArgs, RpcErr> {
     let items: Vec<Value> = match params {
         Value::Array(a) => a.clone(),
         Value::Null => Vec::new(),
         v => vec![v.clone()],
     };
     let n = items.len();
+    if n > u8::MAX as usize {
+        return Err(RpcErr::bad_params(format!("too many arguments ({n}, max 255)")));
+    }
+    let mut extra: Vec<Option<Vec<u8>>> = extra.into_iter().map(Some).collect();
     let mut e = EncodedArgs { types: vec![0; n], vals: vec![0; 8 * n], blobs: Vec::new() };
     for (i, v) in items.into_iter().enumerate() {
         let off = 8 * i;
@@ -158,8 +162,16 @@ fn encode_args(params: &Value, mut extra: Vec<Vec<u8>>) -> Result<EncodedArgs, R
                 e.blobs.push(s.into_bytes());
             }
             Value::Object(m) if m.len() == 1 && m.contains_key("bsend") => {
-                let k = m.get("bsend").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let bytes = extra.get_mut(k).map(|b| std::mem::take(b)).unwrap_or_default();
+                let k = m["bsend"].as_u64().and_then(|k| usize::try_from(k).ok()).ok_or_else(|| {
+                    RpcErr::bad_params(format!("arg {i}: blob_ref expects a non-negative integer index"))
+                })?;
+                let count = extra.len();
+                let slot = extra.get_mut(k).ok_or_else(|| {
+                    RpcErr::bad_params(format!("arg {i}: blob_ref index {k} out of range ({count} blobs)"))
+                })?;
+                let bytes = slot.take().ok_or_else(|| {
+                    RpcErr::bad_params(format!("arg {i}: blob_ref index {k} used more than once"))
+                })?;
                 e.types[i] = wire::AT_Y;
                 e.blobs.push(bytes);
             }
@@ -180,6 +192,11 @@ fn encode_args(params: &Value, mut extra: Vec<Vec<u8>>) -> Result<EncodedArgs, R
                 )))
             }
         }
+    }
+    if let Some(unused) = extra.iter().position(Option::is_some) {
+        return Err(RpcErr::bad_params(format!(
+            "blob_ref index {unused} was never referenced by params"
+        )));
     }
     Ok(e)
 }
@@ -253,8 +270,8 @@ pub struct Peer {
     /// Negotiated union: index equals mi; idx maps name -> mi
     table: Mutex<Vec<String>>,
     idx: Mutex<HashMap<String, u16>>,
-    ready: tokio::sync::watch::Sender<bool>,
-    ready_rx: tokio::sync::watch::Receiver<bool>,
+    ready: tokio::sync::watch::Sender<u8>,
+    ready_rx: tokio::sync::watch::Receiver<u8>,
     default_timeout_ms: std::sync::atomic::AtomicU64,
     /// The reader thread lives outside the runtime, so spawn needs a captured handle
     handle: tokio::runtime::Handle,
@@ -266,6 +283,8 @@ pub struct Peer {
     /// How long a sender waits when slots are exhausted
     slot_wait: Duration,
     silent: std::sync::atomic::AtomicBool,
+    /// Whether the HI frame has already been sent (late registrations cannot join negotiation)
+    hi_sent: AtomicBool,
 }
 
 impl Peer {
@@ -278,7 +297,8 @@ impl Peer {
     ) -> (Arc<Peer>, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(cap);
         let frees_q = FreeQ::new(tx.clone(), tokio::runtime::Handle::current());
-        let (ready, ready_rx) = tokio::sync::watch::channel(false);
+        // 0 = pending, 1 = negotiated, 2 = closed (EOF / protocol error)
+        let (ready, ready_rx) = tokio::sync::watch::channel(0u8);
         let peer = Arc::new(Peer {
             name,
             tx,
@@ -306,13 +326,36 @@ impl Peer {
             ),
             shm,
             silent: std::sync::atomic::AtomicBool::new(false),
+            hi_sent: AtomicBool::new(false),
         });
         (peer, rx)
     }
 
     // ---------------- method table: registration + startup negotiation ----------------
-    /// Register a method. params/ret serve only startup signature checks with the peer; runtime encoding is self-describing
-    pub fn register(&self, name: &str, params: &str, ret: &str, handler: Handler) {
+    /// Register a method. params/ret serve only startup signature checks with the peer; runtime encoding is self-describing.
+    /// Must be called before `start()` (HI), otherwise the peer never learns the name and calls fail.
+    pub fn register(&self, name: &str, params: &str, ret: &str, handler: Handler) -> Result<(), RpcErr> {
+        if self.hi_sent.load(Ordering::Acquire) {
+            return Err(RpcErr::msg(format!(
+                "cannot register `{name}` after HI; declare parent methods in start_with_setup before HI"
+            )));
+        }
+        // HI length fields are u16 and the method-name budget is 4096 bytes (see design section 4).
+        if name.is_empty() || name.len() > 4096 {
+            return Err(RpcErr::msg(format!(
+                "invalid method name length {} (expected 1..=4096 bytes)",
+                name.len()
+            )));
+        }
+        if params.len() > 4096 || ret.len() > 4096 {
+            return Err(RpcErr::msg("method signature too long (max 4096 bytes)"));
+        }
+        if !params.bytes().all(|c| matches!(c, b's' | b'y' | b'n' | b'b' | b'z')) {
+            return Err(RpcErr::msg(format!("invalid param signature `{params}`")));
+        }
+        if !ret.bytes().all(|c| matches!(c, b's' | b'j' | b'b' | b'v')) {
+            return Err(RpcErr::msg(format!("invalid return signature `{ret}`")));
+        }
         let sig = crate::wire::SigEntry {
             name: name.to_owned(),
             params: params.to_owned(),
@@ -322,6 +365,7 @@ impl Peer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(name.to_owned(), LocalMethod { sig, handler });
+        Ok(())
     }
 
     /// Locally declared method table (the HI frame payload)
@@ -333,7 +377,7 @@ impl Peer {
             .values()
             .map(|m| m.sig.clone())
             .collect();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v.sort_by(|a, b| crate::methods::cmp_js_str(&a.name, &b.name));
         v
     }
 
@@ -357,8 +401,14 @@ impl Peer {
 
     /// Send HI: once by the parent after spawn, once by the child before its read loop
     pub fn start(&self) {
-        let frame = crate::wire::build_hi(&self.local_table());
-        let _ = self.tx.try_send(frame);
+        let table = self.local_table();
+        match crate::wire::build_hi(&table) {
+            Ok(frame) => {
+                self.hi_sent.store(true, Ordering::Release);
+                let _ = self.tx.try_send(frame);
+            }
+            Err(e) => self.shutdown(&format!("cannot build HI frame: {e}")),
+        }
     }
 
     /// Wait for negotiation to finish (every business call passes through here)
@@ -366,22 +416,19 @@ impl Peer {
         let mut rx = self.ready_rx.clone();
         let wait = async {
             loop {
-                if *rx.borrow() {
-                    return;
+                match *rx.borrow() {
+                    1 => return Ok(()),
+                    2 => return Err(RpcErr::msg("channel closed")),
+                    _ => {}
                 }
                 if rx.changed().await.is_err() {
-                    return;
+                    return Err(RpcErr::msg("channel closed"));
                 }
             }
         };
         tokio::time::timeout(self.default_timeout(), wait)
             .await
-            .map_err(|_| RpcErr::msg(format!("handshake timeout after {:?}", self.default_timeout())))?;
-        if *self.ready_rx.borrow() {
-            Ok(())
-        } else {
-            Err(RpcErr::msg("channel closed"))
-        }
+            .map_err(|_| RpcErr::msg(format!("handshake timeout after {:?}", self.default_timeout())))?
     }
 
     /// Wait for negotiation (the parent may await once after startup to confirm the table)
@@ -401,9 +448,13 @@ impl Peer {
             return;
         }
         let (table, idx) = crate::methods::build_index(&mine, &peer);
+        if table.len() > u16::MAX as usize {
+            self.shutdown("too many methods for u16 mi");
+            return;
+        }
         *self.table.lock().unwrap_or_else(|e| e.into_inner()) = table;
         *self.idx.lock().unwrap_or_else(|e| e.into_inner()) = idx;
-        let _ = self.ready.send(true);
+        let _ = self.ready.send(1);
         eprintln!("[{}] method table negotiated: {} → {:?}", self.name, self.method_table().len(), self.method_table());
     }
 
@@ -427,6 +478,14 @@ impl Peer {
             let shm = self.shm.as_ref().ok_or_else(|| {
                 RpcErr::msg("strings/bytes require shared memory: set RPC_SHM")
             })?;
+            let quota = std::cmp::max(1, shm.slot_count() / 2 - 1);
+            if e.blobs.len() > quota {
+                // Otherwise alloc_slots can never succeed and the caller would hang until slot_wait.
+                return Err(RpcErr::bad_params(format!(
+                    "{} string/byte arguments exceed the per-side slot quota of {quota}",
+                    e.blobs.len()
+                )));
+            }
             let descs = self.alloc_slots(&e.blobs, true).await.ok_or_else(|| {
                 eprintln!(
                     "[{}] shm slots exhausted: waited {:?} (free={}/{}, held req={} resp={}, blobs={})",
@@ -450,7 +509,7 @@ impl Peer {
                 }
             }
         }
-        let frame = wire::build_call(kind, mi, id, &e.types, &e.vals);
+        let frame = wire::build_call(kind, mi, id, &e.types, &e.vals).map_err(RpcErr::bad_params)?;
         if self.send_frame(frame).await {
             Ok(())
         } else {
@@ -506,6 +565,9 @@ impl Peer {
         // so a saturated request quota still leaves room to answer, and nested calls cannot deadlock.
         let quota = std::cmp::max(1, shm.slot_count() / 2 - 1);
         let need = blobs.len();
+        if need > quota {
+            return None; // impossible to satisfy; never wait for the slot timeout
+        }
         let deadline = tokio::time::Instant::now() + self.slot_wait;
         loop {
             let ok = shm.free_count() >= need
@@ -755,6 +817,8 @@ impl Peer {
     }
 
     /// Fixed header + value area -> argument array. Byte args become {"blob":[slot,len]} views recorded in deferred.
+    /// On any error, every peer slot claimed while decoding is returned to `deferred` so `dispatch` ACKs it
+    /// instead of leaking it until the peer exhausts its slot quota.
     fn decode_args(
         &self,
         h: &wire::Hdr,
@@ -768,6 +832,34 @@ impl Peer {
             return Err(RpcErr::msg("short args"));
         }
         let types = &body[types_at..types_at + n];
+        // Claim every shm slot in this frame up front: if any argument fails to decode,
+        // `dispatch` ACKs all of them instead of leaking slots from unvisited arguments.
+        for i in 0..n {
+            if matches!(types[i], wire::AT_S | wire::AT_Y) {
+                let off = vals + 8 * i;
+                deferred.push(u32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+            }
+        }
+        let mut strings: Vec<u32> = Vec::new();
+        let res = self.decode_args_inner(body, types, &mut strings);
+        match res {
+            Ok(v) => {
+                deferred.retain(|s| !strings.contains(s));
+                self.free_slots_blocking(&strings); // return string slots as soon as decoding is done
+                Ok(v)
+            }
+            Err(e) => Err(e), // every claimed slot stays in `deferred` for dispatch to ACK
+        }
+    }
+
+    fn decode_args_inner(
+        &self,
+        body: &[u8],
+        types: &[u8],
+        strings: &mut Vec<u32>,
+    ) -> Result<Value, RpcErr> {
+        let n = types.len();
+        let vals = wire::HEAD;
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let off = vals + 8 * i;
@@ -785,12 +877,11 @@ impl Peer {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|e| RpcErr::msg(format!("s not utf-8: {e}")))?
                         .to_owned();
-                    self.free_slots_blocking(&[slot]); // return it as soon as decoding is done
+                    strings.push(slot);
                     out.push(Value::String(text));
                 }
                 wire::AT_Y => {
                     out.push(json!({ "blob": [slot, len] }));
-                    deferred.push(slot); // returned after the handler finishes
                 }
                 wire::AT_N => {
                     // JS has only numbers: restore integral values as i64, keep the rest as f64.
@@ -822,46 +913,42 @@ impl Peer {
         self.shm.as_ref()?.view(slot, len)
     }
 
-    fn on_response(&self, id: u64, r: &wire::Res) {
-        let Some(tx) = self.pending().remove(&id) else {
-            // Response arriving after a timeout: its slots live in the peer region, so ACK them back
-            if r.slot != 0 {
-                self.free_slots_blocking(&[r.slot]);
-                self.kick_frees();
-            }
-            return;
-        };
+    fn release_res_slot(&self, r: &wire::Res) {
+        // Every response slot lives in the peer region; ACK it on all paths (including errors and no-pending).
+        if r.slot != 0 {
+            self.free_slots_blocking(&[r.slot]);
+            self.kick_frees();
+        }
+    }
+
+    fn decode_res(&self, r: &wire::Res) -> Result<Out, RpcErr> {
         if r.rkind == wire::RT_ERR {
-            let _ = tx.send(Err(RpcErr::msg(String::from_utf8_lossy(r.msg).into_owned())));
-            return;
+            return Err(RpcErr::msg(String::from_utf8_lossy(r.msg).into_owned()));
         }
         if r.rkind == wire::RT_NONE {
-            let _ = tx.send(Ok(Out::Val(Value::Null)));
-            return;
+            return Ok(Out::Val(Value::Null));
         }
-        let Some(shm) = self.shm.clone() else {
-            let _ = tx.send(Err(RpcErr::msg("response but no shm")));
-            return;
-        };
-        let Some(view) = shm.view(r.slot, r.len) else {
-            let _ = tx.send(Err(RpcErr::msg("bad response slot")));
-            return;
-        };
-        let out = match r.rkind {
-            wire::RT_S => match std::str::from_utf8(view) {
-                Ok(s) => Ok(Out::Val(Value::String(s.to_owned()))),
-                Err(e) => Err(RpcErr::msg(format!("res not utf-8: {e}"))),
-            },
+        let shm = self.shm.as_ref().ok_or_else(|| RpcErr::msg("response but no shm"))?;
+        let view = shm.view(r.slot, r.len).ok_or_else(|| RpcErr::msg("bad response slot"))?;
+        match r.rkind {
+            wire::RT_S => std::str::from_utf8(view)
+                .map(|s| Out::Val(Value::String(s.to_owned())))
+                .map_err(|e| RpcErr::msg(format!("res not utf-8: {e}"))),
             wire::RT_J => serde_json::from_slice::<Value>(view)
                 .map(Out::Val)
                 .map_err(|e| RpcErr::msg(format!("res not json: {e}"))),
             // Raw byte response: one copy across regions; size is bounded by the slot limit (no extra threshold)
             wire::RT_B => Ok(Out::Bytes(view.to_vec())),
             other => Err(RpcErr::msg(format!("unknown rkind {other}"))),
-        };
-        self.free_slots_blocking(&[r.slot]); // peer-region slot: reclaim via ACK
-        self.kick_frees();
-        let _ = tx.send(out);
+        }
+    }
+
+    fn on_response(&self, id: u64, r: &wire::Res) {
+        if let Some(tx) = self.pending().remove(&id) {
+            let out = self.decode_res(r);
+            let _ = tx.send(out);
+        }
+        self.release_res_slot(r);
     }
 
     async fn on_request(
@@ -904,9 +991,11 @@ impl Peer {
         self.silent.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Close quietly (normal teardown: no `fatal:` log)
+    /// Close quietly (normal teardown: no `fatal:` log, but the reason is visible when not silenced)
     pub fn shutdown_quiet(&self, reason: &str) {
-        let _ = reason;
+        if !self.silent.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[{}] shutting down: {reason}", self.name);
+        }
         self.fail_all(RpcErr::msg("channel closed"));
     }
 
@@ -923,6 +1012,10 @@ impl Peer {
     }
 
     fn fail_all(&self, err: RpcErr) {
+        // Unblock `wait_ready` / `call` immediately on EOF instead of waiting out the handshake timeout.
+        if *self.ready_rx.borrow() == 0 {
+            let _ = self.ready.send(2);
+        }
         for (_, tx) in self.pending().drain() {
             let _ = tx.send(Err(err.clone()));
         }

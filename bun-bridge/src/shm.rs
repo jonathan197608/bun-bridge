@@ -50,6 +50,58 @@ fn rd_u32(map: &MmapMut, at: usize) -> u32 {
     u32::from_le_bytes(map[at..at + 4].try_into().unwrap())
 }
 
+fn bad_shm(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Create/reuse the arena file without following symlinks or exposing payloads to other users.
+/// Reuse (e.g. a fixed `RPC_SHM` path after a crash) is allowed only for a regular file owned
+/// by this uid; permissions are tightened to 0600 before any truncation.
+#[cfg(unix)]
+fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let opts = |fresh: bool| {
+        let mut o = OpenOptions::new();
+        o.read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        if fresh {
+            o.create_new(true);
+        } else {
+            o.create(true);
+        }
+        o
+    };
+    let f = match opts(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let f = opts(false).open(path)?;
+            let md = f.metadata()?;
+            if !md.file_type().is_file() || md.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to reuse shm file not owned by this user",
+                ));
+            }
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.set_len(0)?;
+            f
+        }
+        Err(e) => return Err(e),
+    };
+    f.set_len(len as u64)?;
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.set_len(len as u64)?;
+    Ok(f)
+}
+
 impl Shm {
     fn file_len(slot_size: usize, slot_count: usize) -> usize {
         round_up(HEADER_LEN + 2 * slot_size * slot_count, 4096)
@@ -77,6 +129,9 @@ impl Shm {
     }
 
     pub fn create(path: &str, slot_size: usize, mut slot_count: usize) -> std::io::Result<Shm> {
+        if slot_size == 0 || slot_count == 0 {
+            return Err(bad_shm("slot_size and slot_count must be non-zero"));
+        }
         // Writing past tmpfs capacity raises SIGBUS, and header offsets are u32. Both caps constrain the slot count up front.
         const LIMIT: usize = 0xffff_0000;
         if Self::file_len(slot_size, slot_count) > LIMIT {
@@ -104,13 +159,7 @@ impl Shm {
             slot_count = fit;
         }
         let len = Self::file_len(slot_size, slot_count);
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        f.set_len(len as u64)?;
+        let f = open_arena(path, len)?;
 
         let mut map = unsafe { MmapOptions::new().len(len).map_mut(&f)? };
         map[0..4].copy_from_slice(MAGIC);
@@ -151,15 +200,46 @@ impl Shm {
     }
 
     pub fn open(path: &str) -> std::io::Result<Shm> {
+        #[cfg(unix)]
+        let f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
         let f = OpenOptions::new().read(true).write(true).open(path)?;
         let map = unsafe { MmapOptions::new().map_mut(&f)? };
+        if map.len() < HEADER_LEN {
+            return Err(bad_shm("short shm header"));
+        }
         if &map[0..4] != MAGIC {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad shm magic"));
+            return Err(bad_shm("bad shm magic"));
+        }
+        if rd_u32(&map, 4) != VERSION {
+            return Err(bad_shm("bad shm version"));
         }
         let slot_size = rd_u32(&map, 8) as usize;
         let slot_count = rd_u32(&map, 12) as usize;
         let a_off = rd_u32(&map, 16) as usize;
+        let a_len = rd_u32(&map, 20) as usize;
         let b_off = rd_u32(&map, 24) as usize;
+        let b_len = rd_u32(&map, 28) as usize;
+        let expected_len = slot_size
+            .checked_mul(slot_count)
+            .ok_or_else(|| bad_shm("shm size overflow"))?;
+        if slot_size == 0
+            || slot_count == 0
+            || a_len != expected_len
+            || b_len != expected_len
+            || a_off < HEADER_LEN
+            || a_off.checked_add(a_len) != Some(b_off)
+            || b_off.checked_add(b_len).map_or(true, |end| end > map.len())
+        {
+            return Err(bad_shm("bad shm region layout"));
+        }
 
         Ok(Shm {
             map: UnsafeCell::new(map),

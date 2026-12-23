@@ -5,6 +5,34 @@ import { dirname } from "node:path";
 
 const HEADER_LEN = 64;
 const TRACE_SLOT = !!process.env.RPC_TRACE_SLOT;
+const C = fs.constants as any;
+const NOFOLLOW = C.O_NOFOLLOW ?? 0;
+const uid = () => (typeof process.getuid === "function" ? process.getuid() : null);
+
+/** Open the arena without following symlinks; reuse only a regular file owned by this uid, with mode 0600. */
+function openArena(path: string, size?: number): { fd: number; fresh: boolean } {
+  try {
+    const fd = fs.openSync(path, C.O_RDWR | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
+    if (size !== undefined) fs.ftruncateSync(fd, size);
+    return { fd, fresh: true };
+  } catch (e: any) {
+    if (e?.code !== "EEXIST" || size === undefined) throw e;
+    const st = fs.lstatSync(path);
+    const me = uid();
+    if (!st.isFile() || (me !== null && st.uid !== me)) {
+      throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
+    }
+    const fd = fs.openSync(path, C.O_RDWR | NOFOLLOW);
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || (me !== null && fst.uid !== me)) {
+      fs.closeSync(fd);
+      throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
+    }
+    fs.fchmodSync(fd, 0o600);
+    fs.ftruncateSync(fd, 0);
+    return { fd, fresh: false };
+  }
+}
 const roundUp = (n: number, to: number) => Math.ceil(n / to) * to;
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)} MiB`;
 
@@ -66,23 +94,56 @@ export class ShmArena {
     buf.writeUInt32LE(aLen, 20);
     buf.writeUInt32LE(bOff, 24);
     buf.writeUInt32LE(aLen, 28);
-    fs.writeFileSync(path, buf);
+    const { fd } = openArena(path, size);
+    try {
+      fs.writeSync(fd, buf, 0, buf.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
     const map = (Bun as any).mmap(path, { shared: true }) as Uint8Array;
     return new ShmArena(map, slotSize, count, aOff, bOff);
   }
 
   /** Joiner side: region B belongs to self */
   static open(path: string): ShmArena {
+    const fd = fs.openSync(path, C.O_RDWR | NOFOLLOW);
     const hdr = Buffer.alloc(HEADER_LEN);
-    const fd = fs.openSync(path, "r+");
-    fs.readSync(fd, hdr, 0, HEADER_LEN, 0);
-    fs.closeSync(fd);
-    if (hdr.toString("ascii", 0, 4) !== "RSHM") throw new Error("bad shm magic");
+    let got = 0;
+    let fileSize = 0;
+    try {
+      while (got < HEADER_LEN) {
+        const n = fs.readSync(fd, hdr, got, HEADER_LEN - got, got);
+        if (n === 0) break;
+        got += n;
+      }
+      fileSize = fs.fstatSync(fd).size;
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (got < HEADER_LEN || hdr.toString("ascii", 0, 4) !== "RSHM") {
+      throw new Error("bad shm magic");
+    }
+    if (hdr.readUInt32LE(4) !== 1) throw new Error("bad shm version");
     const slotSize = hdr.readUInt32LE(8);
     const count = hdr.readUInt32LE(12);
     const aOff = hdr.readUInt32LE(16);
+    const aLen = hdr.readUInt32LE(20);
     const bOff = hdr.readUInt32LE(24);
+    const bLen = hdr.readUInt32LE(28);
+    const expected = slotSize * count;
+    if (
+      !slotSize ||
+      !count ||
+      aLen !== expected ||
+      bLen !== expected ||
+      aOff < HEADER_LEN ||
+      aOff + aLen !== bOff ||
+      bOff + bLen > fileSize
+    ) {
+      throw new Error("bad shm region layout");
+    }
     const map = (Bun as any).mmap(path, { shared: true }) as Uint8Array;
+    if (map.byteLength < bOff + bLen) throw new Error("bad shm region layout");
     return new ShmArena(map, slotSize, count, bOff, aOff);
   }
 

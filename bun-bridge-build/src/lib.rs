@@ -159,9 +159,8 @@ impl Build {
         }
     }
 
-    /// Target platform; defaults to the host (x86_64 = amd64). The `BUN_BRIDGE_TARGET` env var wins.
     /// Target platform. Accepts a bun name (`bun-linux-arm64`) or a cargo triple (`aarch64-unknown-linux-gnu`).
-    /// When unset: cargo's `TARGET` (what `cargo build --target` requests), then `HOST`, then build-machine detection.
+    /// Priority: `Build::target(...)` > `BUN_BRIDGE_TARGET` > cargo's `TARGET` > `HOST` > build-machine detection.
     pub fn target(mut self, t: impl Into<String>) -> Self {
         self.target = Some(bun::normalize_target(&t.into()));
         self
@@ -237,6 +236,7 @@ impl Build {
         println!("cargo:rerun-if-changed={}", art.entry_ts.display());
         println!("cargo:rerun-if-env-changed=BUN_BRIDGE_TARGET");
         println!("cargo:rerun-if-env-changed=BUN_BRIDGE_BUN");
+        println!("cargo:rerun-if-env-changed=BUN_BRIDGE_SKIP");
         println!("cargo:rustc-env=BUN_BRIDGE_CHILD={}", art.child.display());
         println!("cargo:rustc-env=BUN_BRIDGE_TARGET_NAME={}", art.target);
         Ok(art)
@@ -463,9 +463,12 @@ fn mirror_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if from.is_dir() {
+        // Use file_type() (no symlink follow), matching walk(): a symlink to an ancestor
+        // would otherwise recurse forever and overflow the stack.
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
             mirror_tree(&from, &to)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&from, &to)?;
         }
     }

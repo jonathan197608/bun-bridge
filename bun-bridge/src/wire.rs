@@ -59,24 +59,27 @@ pub struct SigEntry {
     pub ret: String,
 }
 
-/// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena)
-pub fn build_hi(entries: &[SigEntry]) -> Vec<u8> {
+/// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena).
+/// Fails instead of silently truncating any u16 length field or the u16 entry count.
+pub fn build_hi(entries: &[SigEntry]) -> Result<Vec<u8>, String> {
+    let count = u16::try_from(entries.len()).map_err(|_| "too many methods for HI (max 65535)")?;
     let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&[0u8; HEAD]);
     body[0] = KIND_HI;
-    body.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
     for e in entries {
         for part in [&e.name, &e.params, &e.ret] {
             let b = part.as_bytes();
-            let n = b.len().min(65535);
-            body.extend_from_slice(&(n as u16).to_le_bytes());
-            body.extend_from_slice(&b[..n]);
+            let n = u16::try_from(b.len())
+                .map_err(|_| format!("HI field too long ({} bytes, max 65535): {part}", b.len()))?;
+            body.extend_from_slice(&n.to_le_bytes());
+            body.extend_from_slice(b);
         }
     }
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 pub fn parse_hi(body: &[u8]) -> Option<Vec<SigEntry>> {
@@ -123,20 +126,24 @@ pub fn parse_hdr(body: &[u8]) -> Option<Hdr> {
     })
 }
 
-/// REQ / NOTI: the caller fills vals according to types (numbers as f64 bit patterns, descriptors as slot+len)
-pub fn build_call(kind: u8, mi: u16, id: u32, types: &[u8], vals: &[u8]) -> Vec<u8> {
-    let n = types.len();
-    let mut out = Vec::with_capacity(4 + HEAD + vals.len() + n);
-    out.extend_from_slice(&((HEAD + vals.len() + n) as u32).to_le_bytes());
+/// REQ / NOTI: the caller fills vals according to types (numbers as f64 bit patterns, descriptors as slot+len).
+/// Rejects >255 arguments rather than truncating `nargs` to u8.
+pub fn build_call(kind: u8, mi: u16, id: u32, types: &[u8], vals: &[u8]) -> Result<Vec<u8>, String> {
+    let n = u8::try_from(types.len()).map_err(|_| format!("too many arguments ({}, max 255)", types.len()))?;
+    if vals.len() != 8 * types.len() {
+        return Err(format!("vals length {} != 8 * nargs {}", vals.len(), types.len()));
+    }
+    let mut out = Vec::with_capacity(4 + HEAD + vals.len() + types.len());
+    out.extend_from_slice(&((HEAD + vals.len() + types.len()) as u32).to_le_bytes());
     out.push(kind);
-    out.push(n as u8);
+    out.push(n);
     out.extend_from_slice(&mi.to_le_bytes());
     out.extend_from_slice(&id.to_le_bytes());
     out.push(0); // rkind
     out.extend_from_slice(&[0u8; 7]);
     out.extend_from_slice(vals);
     out.extend_from_slice(types);
-    out
+    Ok(out)
 }
 
 pub fn build_res(id: u32, rkind: u8, slot: u32, len: u32, msg: &[u8]) -> Vec<u8> {
@@ -199,13 +206,12 @@ pub fn parse_ack(body: &[u8]) -> Vec<u32> {
     if body.len() < HEAD + 4 {
         return Vec::new();
     }
-    let n = u32::from_le_bytes(body[HEAD..HEAD + 4].try_into().unwrap()) as usize;
+    // The count is untrusted; never allocate more than the frame can actually hold.
+    let max = (body.len() - (HEAD + 4)) / 4;
+    let n = (u32::from_le_bytes(body[HEAD..HEAD + 4].try_into().unwrap()) as usize).min(max);
     let mut v = Vec::with_capacity(n);
     for i in 0..n {
         let o = HEAD + 4 + 4 * i;
-        if o + 4 > body.len() {
-            break;
-        }
         v.push(u32::from_le_bytes(body[o..o + 4].try_into().unwrap()));
     }
     v
@@ -230,7 +236,7 @@ mod tests {
         let long = format!("{}.求和", "示例目录与演示模块".repeat(10)); // 60 chars, 180 B + 6 B
         assert!(long.len() > 255, "test case must exceed 255 bytes, len={}", long.len());
         let entries = vec![sig(&long), sig("api.add")];
-        let frame = build_hi(&entries);
+        let frame = build_hi(&entries).unwrap();
         let body = &frame[4..];
         let back = parse_hi(body).expect("parse_hi");
         assert_eq!(back.len(), 2);
@@ -243,7 +249,7 @@ mod tests {
     #[test]
     fn hi_roundtrip_plain() {
         let entries = vec![sig("api.add"), sig("示例目录.演示模块.打招呼")];
-        let frame = build_hi(&entries);
+        let frame = build_hi(&entries).unwrap();
         let back = parse_hi(&frame[4..]).unwrap();
         assert_eq!(back, entries);
     }

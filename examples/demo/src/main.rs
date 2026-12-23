@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handler(|(msg,): (String,), _peer| async move {
                 Ok(Out::Val(json!(format!("host saw {} bytes", msg.len()))))
             }),
-        );
+        ).expect("register hostLog");
         peer.register(
             "log",
             "s",
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("[parent] child said: {msg}");
                 Ok(Out::Val(json!(format!("ack({})", msg.len()))))
             }),
-        );
+        ).expect("register log");
     })
     .await?;
 

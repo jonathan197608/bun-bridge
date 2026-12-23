@@ -17,7 +17,7 @@ bun_bridge_build::Build::new("src").run_and_emit()?;
 let bridge = bun_bridge::Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
     peer.register("log", "s", "s", bun_bridge::handler(|(m,): (String,), _| async move {
         Ok(bun_bridge::Out::Val(serde_json::json!(m)))
-    }));
+    })).expect("register log");
 }).await?;
 let n = bridge.call("api.add", serde_json::json!([1, 2])).await?.into_val();
 ```

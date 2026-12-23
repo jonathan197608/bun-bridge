@@ -49,12 +49,14 @@ struct CallSite {
     name: String,
     /// Whole call expression span start (the key used by the await/rewrite checks)
     call_start: u32,
-    /// Callee identifier start: where `await ` goes
+    /// Callee start: where `await ` goes
     callee_start: u32,
     line: usize,
     column: usize,
     caller: Option<usize>,
     is_host: bool,
+    /// For `ns.foo()` / `default.foo()` calls: (imported binding, member name)
+    member: Option<(String, String)>,
     target: Option<usize>,
     awaitable: bool,
     awaited: bool,
@@ -89,6 +91,11 @@ struct Collector<'a> {
     callee_spans: HashSet<u32>,
     /// `(file, name, start, line)` for identifiers used as values (not called, not exported)
     value_uses: Vec<(usize, String, u32, usize)>,
+    /// `(file, object, property, property_span_start, line)` for non-called member accesses
+    member_uses: Vec<(usize, String, String, u32, usize)>,
+    /// Lexical binding names per enclosing scope (module scope is index 0). Import bindings are
+    /// intentionally excluded so passing an imported async function as a value is still caught.
+    scopes: Vec<HashSet<String>>,
 }
 
 impl<'a> Collector<'a> {
@@ -116,7 +123,9 @@ impl<'a> Visit<'a> for Collector<'a> {
             needs_async: false,
         });
         self.stack.push(idx);
+        self.scopes.push(HashSet::new());
         walk::walk_function(self, f, flags);
+        self.scopes.pop();
         self.stack.pop();
     }
 
@@ -137,27 +146,45 @@ impl<'a> Visit<'a> for Collector<'a> {
         if let Some(e) = f.body.as_expression() {
             self.allow(e);
         }
+        self.scopes.push(HashSet::new());
         walk::walk_arrow_function_expression(self, f);
+        self.scopes.pop();
         self.stack.pop();
     }
 
     fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = &e.callee {
-            let name = id.name.to_string();
+        let info = match &e.callee {
+            Expression::Identifier(id) => Some((id.name.to_string(), id.span.start, None)),
+            Expression::StaticMemberExpression(m) => {
+                if let Expression::Identifier(obj) = &m.object {
+                    self.callee_spans.insert(m.property.span.start);
+                    Some((
+                        format!("{}.{}", obj.name, m.property.name),
+                        e.span.start,
+                        Some((obj.name.to_string(), m.property.name.to_string())),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((name, callee_start, member)) = info {
             let start = e.span.start;
             let before = &self.src[..start as usize];
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().map(|s| s.chars().count() + 1).unwrap_or(1);
-            self.callee_spans.insert(id.span.start);
+            self.callee_spans.insert(callee_start);
             self.calls.push(CallSite {
                 file: self.file,
-                is_host: self.host.contains(&name),
+                is_host: member.is_none() && self.host.contains(&name),
                 name,
                 call_start: start,
-                callee_start: id.span.start,
+                callee_start,
                 line,
                 column,
                 caller: self.caller(),
+                member,
                 target: None,
                 awaitable: false,
                 awaited: false,
@@ -173,8 +200,28 @@ impl<'a> Visit<'a> for Collector<'a> {
         walk::walk_call_expression(self, e);
     }
 
+    fn visit_import_declaration(&mut self, _d: &ImportDeclaration<'a>) {
+        // Imports are resolved separately by collect_names; skipping them here keeps their
+        // local names out of `scopes` so passing an imported async function as a value is caught.
+    }
+
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(id.name.to_string());
+        }
+        walk::walk_binding_identifier(self, id);
+    }
+
+    fn visit_block_statement(&mut self, b: &BlockStatement<'a>) {
+        self.scopes.push(HashSet::new());
+        walk::walk_block_statement(self, b);
+        self.scopes.pop();
+    }
+
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if !self.callee_spans.contains(&id.span.start) {
+        if !self.callee_spans.contains(&id.span.start)
+            && !self.scopes.iter().any(|s| s.contains(id.name.as_str()))
+        {
             let line = line_of(self.src, id.span.start);
             self.value_uses
                 .push((self.file, id.name.to_string(), id.span.start, line));
@@ -262,7 +309,25 @@ impl<'a> Visit<'a> for Collector<'a> {
 
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
         self.allow(&m.object);
+        if !self.callee_spans.contains(&m.property.span.start) {
+            let obj = match &m.object {
+                Expression::Identifier(id) => id.name.to_string(),
+                _ => String::new(),
+            };
+            self.member_uses.push((
+                self.file,
+                obj,
+                m.property.name.to_string(),
+                m.property.span.start,
+                line_of(self.src, m.property.span.start),
+            ));
+        }
         walk::walk_static_member_expression(self, m);
+    }
+
+    fn visit_chain_expression(&mut self, e: &ChainExpression<'a>) {
+        self.awaitable.insert(e.expression.span().start);
+        walk::walk_chain_expression(self, e);
     }
 
     fn visit_computed_member_expression(&mut self, m: &ComputedMemberExpression<'a>) {
@@ -313,10 +378,18 @@ impl<'a> Collector<'a> {
 
 /// Rewrite every file so host calls look synchronous.
 pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
-    let file_of: HashMap<PathBuf, usize> = paths.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
+    // `imports::resolve` returns canonical paths, while `Build` passes `absolute` paths
+    // (on macOS `/var` != `/private/var`) — index both spellings so cross-file imports resolve.
+    let mut file_of: HashMap<PathBuf, usize> = paths.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
+    for (i, p) in paths.iter().enumerate() {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            file_of.entry(c).or_insert(i);
+        }
+    }
     let mut fns: Vec<FnInfo> = Vec::new();
     let mut calls: Vec<CallSite> = Vec::new();
     let mut value_uses: Vec<(usize, String, u32, usize)> = Vec::new();
+    let mut member_uses: Vec<(usize, String, String, u32, usize)> = Vec::new();
 
     // 1. Collect functions, calls and awaitable positions
     for (i, src) in sources.iter().enumerate() {
@@ -335,6 +408,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             awaited: HashSet::new(),
             callee_spans: HashSet::new(),
             value_uses: Vec::new(),
+            member_uses: Vec::new(),
+            scopes: vec![HashSet::new()],
         };
         c.visit_program(&program);
         let base = fns.len();
@@ -349,6 +424,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             calls.push(s);
         }
         value_uses.extend(c.value_uses);
+        member_uses.extend(c.member_uses);
     }
 
     // 2. Resolve call targets: local functions first, then imported ones
@@ -360,6 +436,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let mut locals: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
     let mut exports: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
     let mut imported: Vec<HashMap<String, (PathBuf, String)>> = vec![HashMap::new(); sources.len()];
+    let mut namespaces: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
+    let mut defaults: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
     let mut export_refs: Vec<HashSet<u32>> = vec![HashSet::new(); sources.len()];
 
     for (i, src) in sources.iter().enumerate() {
@@ -371,6 +449,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut locals[i],
             &mut exports[i],
             &mut imported[i],
+            &mut namespaces[i],
+            &mut defaults[i],
             &mut export_refs[i],
         );
     }
@@ -379,7 +459,48 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         if s.is_host {
             continue;
         }
-        s.target = resolve_target(s.file, &s.name, &locals, &exports, &imported, &file_of, &index);
+        if let Some((obj, prop)) = &s.member {
+            if let Some(target) = namespaces[s.file].get(obj).or_else(|| defaults[s.file].get(obj)) {
+                let Some(ti) = file_of.get(target).copied() else {
+                    return Err(format!(
+                        "{}:{}:{}: imported module for `{}.{}` is outside the scan set",
+                        paths[s.file].display(),
+                        s.line,
+                        s.column,
+                        obj,
+                        prop
+                    ));
+                };
+                let exported = if namespaces[s.file].contains_key(obj) {
+                    prop.as_str()
+                } else {
+                    "default"
+                };
+                let Some(pos) = exports[ti].get(exported).copied() else {
+                    // A namespace/default member call we cannot resolve could reach a host call.
+                    return Err(format!(
+                        "{}:{}:{}: cannot resolve `{}.{}` to an exported function; awaitify fails closed instead of emitting a silent Promise",
+                        paths[s.file].display(),
+                        s.line,
+                        s.column,
+                        obj,
+                        prop
+                    ));
+                };
+                s.target = index.get(&(ti, pos)).copied();
+                continue;
+            }
+        }
+        s.target = resolve_target(
+            s.file,
+            &s.name,
+            &locals,
+            &exports,
+            &imported,
+            &defaults,
+            &file_of,
+            &index,
+        );
     }
 
     // 3. Propagate: a call to a function that must be async also needs `await`, which makes its own
@@ -440,9 +561,12 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     }
 
     // 4b. A function that reaches a host call must be called, not passed around: a consumer
-    //     (`arr.map(f)`, `setTimeout(f, 0)`, `const cb = f`) would receive a Promise.
+    //     (`arr.map(f)`, `setTimeout(f, 0)`, `const cb = f`, `arr.map(ns.f)`) would receive a Promise.
     for (file, name, start, line) in &value_uses {
-        if export_refs[*file].contains(start) {
+        if export_refs[*file].contains(start)
+            || namespaces[*file].contains_key(name)
+            || defaults[*file].contains_key(name)
+        {
             continue;
         }
         let is_async_fn = fns
@@ -451,6 +575,21 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         if is_async_fn {
             return Err(format!(
                 "{}:{line}: `{name}` reaches a host call and therefore becomes async, but it is used as a value here; a consumer would get a Promise — call it at the call site instead",
+                paths[*file].display()
+            ));
+        }
+    }
+    for (file, obj, prop, _start, line) in &member_uses {
+        let Some(target) = namespaces[*file].get(obj).and_then(|p| file_of.get(p)) else {
+            continue;
+        };
+        let Some(&fi) = exports[*target].get(prop).and_then(|pos| index.get(&(*target, *pos)))
+        else {
+            continue;
+        };
+        if fns[fi].needs_async {
+            return Err(format!(
+                "{}:{line}: `{obj}.{prop}` reaches a host call and therefore becomes async, but it is used as a value here; a consumer would get a Promise — call it at the call site instead",
                 paths[*file].display()
             ));
         }
@@ -466,10 +605,14 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         for f in &fns {
             if f.file == i && f.needs_async && !f.is_async {
                 inserts.push((f.span, "async "));
-                // An async function must declare Promise<T>, so the annotation has to follow
+                // An async function must declare Promise<T>, so the annotation has to follow,
+                // unless it already is Promise<T> / PromiseLike<T> (avoid Promise<Promise<T>>).
                 if let Some((start, end)) = f.ret {
-                    inserts.push((start, "Promise<"));
-                    inserts.push((end, ">"));
+                    let ty = src[start as usize..end as usize].trim_start();
+                    if !ty.starts_with("Promise<") && !ty.starts_with("PromiseLike<") {
+                        inserts.push((start, "Promise<"));
+                        inserts.push((end, ">"));
+                    }
                 }
                 if let Some(n) = &f.name {
                     awakened.insert((i, n.clone()));
@@ -516,6 +659,8 @@ fn collect_names(
     locals: &mut HashMap<String, u32>,
     exports: &mut HashMap<String, u32>,
     imported: &mut HashMap<String, (PathBuf, String)>,
+    namespaces: &mut HashMap<String, PathBuf>,
+    defaults: &mut HashMap<String, PathBuf>,
     export_refs: &mut HashSet<u32>,
 ) {
     for stmt in &program.body {
@@ -577,15 +722,41 @@ fn collect_names(
                     }
                 }
             }
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    exports.insert("default".to_string(), f.span.start);
+                    if let Some(id) = &f.id {
+                        locals.insert(id.name.to_string(), f.span.start);
+                    }
+                }
+                ExportDefaultDeclarationKind::ArrowFunctionExpression(_)
+                | ExportDefaultDeclarationKind::FunctionExpression(_) => {
+                    exports.insert("default".to_string(), e.declaration.span().start);
+                }
+                _ => {}
+            },
             Statement::ImportDeclaration(d) => {
+                if d.import_kind.is_type() {
+                    continue;
+                }
                 let spec = source_of(&d.source);
                 if let Some(target) = imports::resolve(path, &spec) {
                     for s in d.specifiers.iter().flatten() {
-                        if let ImportDeclarationSpecifier::ImportSpecifier(i) = s {
-                            imported.insert(
-                                i.local.name.to_string(),
-                                (target.clone(), module_name(&i.imported)),
-                            );
+                        match s {
+                            ImportDeclarationSpecifier::ImportSpecifier(i) => {
+                                if !i.import_kind.is_type() {
+                                    imported.insert(
+                                        i.local.name.to_string(),
+                                        (target.clone(), module_name(&i.imported)),
+                                    );
+                                }
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                                namespaces.insert(n.local.name.to_string(), target.clone());
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                                defaults.insert(def.local.name.to_string(), target.clone());
+                            }
                         }
                     }
                 }
@@ -642,15 +813,21 @@ fn resolve_target(
     locals: &[HashMap<String, u32>],
     exports: &[HashMap<String, u32>],
     imported: &[HashMap<String, (PathBuf, String)>],
+    defaults: &[HashMap<String, PathBuf>],
     file_of: &HashMap<PathBuf, usize>,
     index: &HashMap<(usize, u32), usize>,
 ) -> Option<usize> {
     if let Some(pos) = locals[file].get(name) {
         return index.get(&(file, *pos)).copied();
     }
-    let (target, imported_name) = imported[file].get(name)?;
+    if let Some((target, imported_name)) = imported[file].get(name) {
+        let ti = *file_of.get(target)?;
+        let pos = exports[ti].get(imported_name)?;
+        return index.get(&(ti, *pos)).copied();
+    }
+    let target = defaults[file].get(name)?;
     let ti = *file_of.get(target)?;
-    let pos = exports[ti].get(imported_name)?;
+    let pos = exports[ti].get("default")?;
     index.get(&(ti, *pos)).copied()
 }
 
@@ -795,6 +972,113 @@ mod tests {
         assert!(p.sources[0].contains("async function readHost"), "{}", p.sources[0]);
         assert!(p.sources[1].contains("async function useIt"), "{}", p.sources[1]);
         assert!(p.sources[1].contains("await readHost(k)"), "{}", p.sources[1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_import_propagates_await_across_files() {
+        let d = tmp("namespace");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        let sa = "import * as u from \"./util\";\nexport function top(k: string): string {\n  return u.leaf(k) + \"!\";\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let p = plan(&paths, &[su.to_string(), sa.to_string()]).expect("plan");
+        assert!(p.sources[0].contains("async function leaf"), "{}", p.sources[0]);
+        assert!(p.sources[1].contains("async function top"), "{}", p.sources[1]);
+        assert!(p.sources[1].contains("await u.leaf(k)"), "{}", p.sources[1]);
+        assert_eq!(p.awaits, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_member_as_value_fails_closed() {
+        let d = tmp("nsvalue");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        let sa = "import * as u from \"./util\";\nexport function top(keys: string[]): string[] {\n  return keys.map(u.leaf);\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let err = plan(&paths, &[su.to_string(), sa.to_string()]).unwrap_err();
+        assert!(err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unresolved_namespace_member_fails_closed() {
+        let d = tmp("nsunknown");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export const obj = { leaf: (k: string) => hostGet(k) };\n";
+        let sa = "import * as u from \"./util\";\nexport function top(k: string): string {\n  return u.obj(k);\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let err = plan(&paths, &[su.to_string(), sa.to_string()]).unwrap_err();
+        assert!(err.contains("fails closed"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn default_import_propagates_await() {
+        let d = tmp("defaultimp");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export default function readHost(k: string): string {\n  return hostGet(k);\n}\n";
+        let sa = "import readHost from \"./util\";\nexport function top(k: string): string {\n  return readHost(k) + \"!\";\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let p = plan(&paths, &[su.to_string(), sa.to_string()]).expect("plan");
+        assert!(p.sources[0].contains("async function readHost"), "{}", p.sources[0]);
+        assert!(p.sources[1].contains("await readHost(k)"), "{}", p.sources[1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn optional_call_gets_await() {
+        let d = tmp("optional");
+        let src = "export function f(m: string): string {\n  return hostGet?.(m);\n}\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("await hostGet?.(m)"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shadowed_local_name_does_not_false_positive() {
+        let d = tmp("shadow");
+        let src = "export function f(m: string): string {\n  return hostGet(m);\n}\nexport function g(): number {\n  const f = 42;\n  { let f = 7; return f; }\n}\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("function g"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn existing_promise_return_is_not_double_wrapped() {
+        let d = tmp("promret");
+        let src = "export function f(m: string): Promise<string> {\n  return hostGet(m);\n}\n";
+        let p = one(&d, "a.ts", src);
+        assert!(!p.sources[0].contains("Promise<Promise<"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("await hostGet(m)"), "{}", p.sources[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

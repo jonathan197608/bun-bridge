@@ -11,7 +11,7 @@ export interface SigEntry {
   ret: string;
 }
 
-/** Union numbering: identical tables yield identical mi values (names are ASCII, so JS and Rust sort alike) */
+/** Union numbering: identical tables yield identical mi values (JS UTF-16 sort matches Rust's cmp_js_str) */
 export function buildIndex(
   a: SigEntry[],
   b: SigEntry[],

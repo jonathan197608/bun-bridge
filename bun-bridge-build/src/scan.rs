@@ -190,9 +190,10 @@ fn line_of(src: &str, byte: usize) -> usize {
 
 fn find_export(s: &str, from: usize) -> Option<usize> {
     let b = s.as_bytes();
-    let mut i = from;
+    let mut i = from.min(b.len());
+    // Byte-wise scan: `from` may land inside a multi-byte UTF-8 character, so never slice `s` here.
     while i + 6 <= b.len() {
-        if &s[i..i + 6] == "export" {
+        if &b[i..i + 6] == b"export" {
             let before_ok = i == 0 || !is_ident_byte(b[i - 1]);
             let after_ok = i + 6 >= b.len() || !is_ident_byte(b[i + 6]);
             if before_ok && after_ok {
@@ -216,11 +217,12 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 }
 
 fn starts_with_kw(s: &str, i: usize, kw: &str) -> bool {
-    if !s[i..].starts_with(kw) {
+    let b = s.as_bytes();
+    if i >= b.len() || !b[i..].starts_with(kw.as_bytes()) {
         return false;
     }
     let end = i + kw.len();
-    end >= s.len() || !is_ident_byte(s.as_bytes()[end])
+    end >= b.len() || !is_ident_byte(b[end])
 }
 
 fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
@@ -465,28 +467,34 @@ fn map_param_type(t: &str) -> Option<char> {
     }
 }
 
-/// Returns (rkind char, is-bytes); an empty annotation counts as `j`
-/// (wire return kind, needs RawBytes wrapping, returns a Promise)
-fn map_ret(t: &str, _file: &str, _line: usize) -> Result<(String, bool, bool), String> {
+/// Returns (rkind char, needs RawBytes wrapping, returns a Promise).
+/// An empty annotation or `any`/`unknown` counts as `j` (a JSON value); anything else is rejected at build time.
+fn map_ret(t: &str, file: &str, line: usize) -> Result<(String, bool, bool), String> {
     if t.trim().is_empty() {
         return Ok(("j".to_string(), false, false));
     }
     let s = simplify(t);
     let was_promise = s.starts_with("Promise<");
-    let inner = s
+    let inner_raw = s
         .strip_prefix("Promise<")
         .and_then(|x| x.strip_suffix('>'))
-        .unwrap_or(&s[..])
-        .trim()
-        .to_string();
+        .unwrap_or(&s[..]);
+    // Simplify again after unwrapping Promise<T>, e.g. Promise<Uint8Array | undefined> -> Uint8Array
+    let inner = simplify(inner_raw);
     let (code, bytes) = match inner.as_str() {
         "void" | "null" | "undefined" => ("v".to_string(), false),
         "string" | "String" => ("s".to_string(), false),
-        "number" | "Number" | "boolean" | "Boolean" => ("j".to_string(), false),
+        "number" | "Number" | "boolean" | "Boolean" | "any" | "unknown" => {
+            ("j".to_string(), false)
+        }
         "Uint8Array" | "Buffer" | "ArrayBuffer" | "ArrayBufferLike" | "ArrayBufferView" => {
             ("b".to_string(), true)
         }
-        _ => ("j".to_string(), false),
+        _ => {
+            return Err(format!(
+                "{file}:{line}: unsupported return type `{t}`; JSON.stringify it and declare `string`, or declare `any`/`unknown` for a JSON value"
+            ))
+        }
     };
     Ok((code, bytes, was_promise))
 }
@@ -687,5 +695,37 @@ export const f = async (s, buf) => buf;
         assert_eq!(got[0].params, "sy");
         assert_eq!(got[0].ret, "b");
         assert!(got[0].is_async);
+    }
+
+    #[test]
+    fn utf8_identifiers_do_not_panic() {
+        let src = "export function f(a: number): number { const 中文 = a; return 中文; }\nexport function 求和(a: number, b: number): number { return a + b; }\n";
+        let got = scan_source(src, "t.ts").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "f");
+        assert_eq!(got[1].name, "求和");
+        assert_eq!(got[1].params, "nn");
+        assert_eq!(got[1].ret, "j"); // number returns are boxed as JSON (`j`)
+    }
+
+    #[test]
+    fn find_export_accepts_non_char_boundary_offset() {
+        let s = "中文 export function f() {}";
+        let off = "中".len() + 1; // inside '文'
+        assert_eq!(find_export(s, off), Some("中文 ".len()));
+    }
+
+    #[test]
+    fn return_type_fail_close_and_promise_unwrap() {
+        let ok = scan_source(
+            "export function a(): Promise<Uint8Array | undefined> { return new Uint8Array(); }\nexport function b(): unknown { return 1; }\n",
+            "t.ts",
+        )
+        .unwrap();
+        assert_eq!((ok[0].ret.as_str(), ok[0].ret_bytes, ok[0].is_async), ("b", true, true));
+        assert_eq!(ok[1].ret, "j");
+
+        let e = scan_source("export function c(): string[] { return []; }\n", "t.ts").unwrap_err();
+        assert!(e.msg.contains("unsupported return type"), "{e}");
     }
 }

@@ -275,3 +275,46 @@ fn non_rewritable_host_call_fails_the_build() {
         .unwrap_err();
     assert!(format!("{err}").contains("cannot be awaited here"), "{err}");
 }
+
+#[test]
+fn namespace_import_chain_is_rewritten_on_mirror() {
+    let root = tempdir("nsmirror");
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function leaf(k: string): string { return hostGet(k); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "import * as u from \"./util\";\nexport function top(k: string): string { return u.leaf(k) + \"!\"; }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    let util = std::fs::read_to_string(out.join("src/util.ts")).unwrap();
+    let a = std::fs::read_to_string(out.join("src/a.ts")).unwrap();
+    assert!(util.contains("export async function leaf"), "{util}");
+    assert!(a.contains("export async function top"), "{a}");
+    assert!(a.contains("return await u.leaf(k)"), "{a}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn mirror_tree_does_not_follow_symlink_loops() {
+    let root = tempdir("symloop");
+    std::fs::create_dir_all(root.join("src/sub")).unwrap();
+    std::fs::write(root.join("src/a.ts"), "export function f(): string { return hostGet('k'); }\n").unwrap();
+    std::os::unix::fs::symlink(root.join("src"), root.join("src/sub/back")).unwrap();
+    let out = root.join("out");
+    bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("mirror must skip symlinks instead of recursing forever");
+    let entry = std::fs::read_to_string(out.join("entry.ts")).unwrap();
+    assert!(entry.contains("already defined; host shim skipped"), "{entry}");
+    let _ = std::fs::remove_dir_all(&root);
+}
