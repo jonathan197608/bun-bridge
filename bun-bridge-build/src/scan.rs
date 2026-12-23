@@ -131,10 +131,24 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
                 continue; // a constant, not a function
             }
             j = skip_ws(bytes, j + 1);
-            let mut arrow_async = false;
+            let mut fn_async = false;
             if starts_with_kw(&clean, j, "async") {
-                arrow_async = true;
+                fn_async = true;
                 j = skip_ws(bytes, j + 5);
+            }
+            // `export const f = ((k: string): string => ...)` / `= (function named(...) { ... })`
+            j = unwrap_wrapping_parens(&clean, j);
+            let mut is_fn_expr = false;
+            if starts_with_kw(&clean, j, "function") {
+                if bytes.get(skip_ws(bytes, j + 8)) == Some(&b'*') {
+                    return Err(err(file, line_of(src, j), "generator functions are not supported"));
+                }
+                j = skip_ws(bytes, j + 8);
+                // A function expression's optional name is a self-binding, not the exported name.
+                if let Some((_, after)) = read_ident(&clean, j) {
+                    j = skip_ws(bytes, after);
+                }
+                is_fn_expr = true;
             }
             if bytes.get(j) != Some(&b'(') {
                 continue; // object or literal
@@ -144,9 +158,12 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
                 err(file, line_of(src, j), m)
             })?;
             let (ret_txt, after_ret) = parse_ret_after_parens(&clean, after_params);
-            if !clean[after_ret..].trim_start().starts_with("=>")
-                && !clean[after_ret..].trim_start().starts_with('{')
-            {
+            let tail = clean[after_ret..].trim_start();
+            if is_fn_expr {
+                if !tail.starts_with('{') {
+                    return Err(err(file, line_of(src, after_ret), "expected `{` after function expression signature"));
+                }
+            } else if !tail.starts_with("=>") && !tail.starts_with('{') {
                 continue;
             }
             let ret_txt = if ret_txt.is_empty() {
@@ -163,7 +180,7 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
                 params,
                 ret: ret.0,
                 ret_bytes: ret.1,
-                is_async: arrow_async || ret.2,
+                is_async: fn_async || ret.2,
                 line: line_of(src, pos),
             });
             i = after_ret;
@@ -212,6 +229,50 @@ fn is_ident_byte(c: u8) -> bool {
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && (b[i] as char).is_whitespace() {
         i += 1;
+    }
+    i
+}
+
+/// Index of the `)` matching the `(` at `start`, or None if unbalanced.
+fn matching_paren(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, &c) in b.iter().enumerate().skip(start) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip wrapping parentheses around a function expression, without consuming the parameter list.
+/// A leading `(` is a wrapper only when its contents start with `(` or `function` (optionally `async`).
+fn unwrap_wrapping_parens(s: &str, mut i: usize) -> usize {
+    let b = s.as_bytes();
+    while b.get(i) == Some(&b'(') {
+        let Some(close) = matching_paren(s, i) else {
+            break;
+        };
+        let inner = s[i + 1..close].trim_start();
+        let inner = inner
+            .strip_prefix("async")
+            .map(|rest| rest.trim_start())
+            .unwrap_or(inner);
+        if inner.starts_with('(') || inner.starts_with("function") {
+            i = skip_ws(b, i + 1);
+        } else {
+            break;
+        }
     }
     i
 }
@@ -660,6 +721,29 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_function_expressions_and_parenthesized_arrows() {
+        let src = r#"
+export const readHost = function named(k: string): string { return k; };
+export const asyncExpr = async function (k: string): Promise<string> { return k; };
+export const parenArrow = ((k: string): string => k);
+export const parenExpr = (function (k: string): string { return k; });
+export const normal = (k: string): string => k;
+"#;
+        let got = scan_source(src, "t.ts").unwrap();
+        let sigs: Vec<_> = got.iter().map(|f| (f.name.as_str(), f.params.as_str(), f.ret.as_str(), f.is_async)).collect();
+        assert_eq!(
+            sigs,
+            vec![
+                ("readHost", "s", "s", false),
+                ("asyncExpr", "s", "s", true),
+                ("parenArrow", "s", "s", false),
+                ("parenExpr", "s", "s", false),
+                ("normal", "s", "s", false),
+            ]
+        );
+    }
 
     #[test]
     fn scans_fn_and_arrow() {

@@ -1,6 +1,6 @@
 //! Regression tests for audit findings (handshake EOF, slot ACKs, shm safety, registration, ordering, lifecycle).
 
-use bun_bridge::{handler, methods, rpc::Peer, shm::Shm, wire};
+use bun_bridge::{handler, methods, rpc::{Out, Peer}, shm::Shm, wire};
 use serde_json::json;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::sync::Arc;
@@ -280,6 +280,7 @@ async fn drop_waits_for_graceful_child_exit() {
     let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
     drop(bridge);
     assert!(std::path::Path::new(flag).exists(), "child did not get a clean stdin EOF before kill");
+    assert!(std::path::Path::new(shm).exists(), "drop must not unlink a caller-supplied arena");
     let _ = std::fs::remove_file(flag);
     let _ = std::fs::remove_file(shm);
 }
@@ -303,4 +304,70 @@ async fn drop_kills_stubborn_child_after_grace() {
     assert!(t.elapsed() >= Duration::from_millis(1500), "left grace period too early: {:?}", t.elapsed());
     assert!(t.elapsed() < Duration::from_secs(5), "kill took too long: {:?}", t.elapsed());
     let _ = std::fs::remove_file(shm);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shm_failure_does_not_tell_child_to_join() {
+    let script = "/tmp/bb-regress-env.sh";
+    let out = "/tmp/bb-regress-env.txt";
+    let shm = "/tmp/bb-regress-env.shm";
+    let _ = std::fs::remove_file(out);
+    std::fs::write(
+        script,
+        format!("#!/bin/sh\nprintf 'JOIN=%s\\n' \"$RPC_SHM_JOIN\" > {out}\ncat >/dev/null\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = bun_bridge::BridgeConfig::default();
+    cfg.child = script.into();
+    cfg.shm_path = Some(shm.into());
+    cfg.shm_slot = 0; // forces Shm::create to fail
+    cfg.shm_count = 4;
+    let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
+    drop(bridge);
+    let seen = std::fs::read_to_string(out).unwrap();
+    assert_eq!(seen.trim(), "JOIN=", "child must not be told to join a nonexistent arena: {seen:?}");
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_file(shm);
+}
+
+#[tokio::test]
+async fn blob_rejects_u64_slot_and_len_without_truncation() {
+    let path = "/tmp/bb-regress-blob-u64.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 1024, 4).unwrap());
+    let (peer, _rx) = Peer::new("rust-parent", 16, Some(shm), 1);
+    let overflow = u32::MAX as u64 + 1;
+    assert!(peer.blob(&json!({"blob": [overflow, 4]})).is_none(), "slot truncation");
+    assert!(peer.blob(&json!({"blob": [0, overflow]})).is_none(), "len truncation");
+    drop(peer);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn oversized_response_reports_blob_vs_slot() {
+    let path = "/tmp/bb-regress-res-size.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 1024, 8).unwrap());
+    let (server, mut rx) = Peer::new("server", 16, Some(shm), 2);
+    server
+        .register(
+            "big",
+            "",
+            "s",
+            handler(|_: serde_json::Value, _| async move { Ok(Out::Val(json!("x".repeat(2000)))) }),
+        )
+        .unwrap();
+    server.dispatch(hi_with_m()[4..].to_vec()); // union table: ["big", "m"], so mi=0 is "big"
+    let req = wire::build_call(wire::KIND_REQ, 0, 1, &[], &[]).unwrap();
+    server.dispatch(req[4..].to_vec());
+    let res = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    let r = wire::parse_res(&res[4..]).unwrap();
+    assert_eq!(r.rkind, wire::RT_ERR);
+    let msg = String::from_utf8_lossy(r.msg);
+    assert!(msg.contains("response blob 2000 > slot 1024"), "unexpected error: {msg}");
+    drop(server);
+    let _ = std::fs::remove_file(path);
 }

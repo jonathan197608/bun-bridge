@@ -559,8 +559,14 @@ impl Peer {
                 .send_frame(wire::build_res(id, wire::RT_ERR, 0, 0, m.as_bytes()))
                 .await;
         }
+        let blob_len = blob.len();
         let Some(descs) = self.alloc_slots(&[blob], false).await else {
-            let m = "shm slots exhausted: response waited too long";
+            let cap = self.shm.as_ref().map(|s| s.slot_size()).unwrap_or(0);
+            let m = if blob_len > cap {
+                format!("response blob {blob_len} > slot {cap}: raise RPC_SHM_SLOT")
+            } else {
+                "shm slots exhausted: response waited too long".to_string()
+            };
             return self
                 .send_frame(wire::build_res(id, wire::RT_ERR, 0, 0, m.as_bytes()))
                 .await;
@@ -938,8 +944,8 @@ impl Peer {
 
     pub fn blob<'a>(&'a self, v: &Value) -> Option<&'a [u8]> {
         let a = v.get("blob")?.as_array()?;
-        let slot = a.first()?.as_u64()? as u32;
-        let len = a.get(1)?.as_u64()? as u32;
+        let slot = u32::try_from(a.first()?.as_u64()?).ok()?;
+        let len = u32::try_from(a.get(1)?.as_u64()?).ok()?;
         self.shm.as_ref()?.view(slot, len)
     }
 

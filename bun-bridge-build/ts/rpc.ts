@@ -242,8 +242,10 @@ export class RpcEndpoint {
     }
     const fail = (msg: string) => {
       if (deferred.length) {
+        // Flush synchronously before close(): kickFrees() defers via setTimeout(0), whose
+        // callback would see `closed` and drop the ACK, leaking the peer's slots.
         this.frees.push(...deferred);
-        this.kickFrees();
+        this.flushFrees();
       }
       this.close(new RpcError(msg));
     };

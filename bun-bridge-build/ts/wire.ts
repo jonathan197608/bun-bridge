@@ -224,7 +224,7 @@ export function makeDecoder(onFrame: (body: Uint8Array) => void) {
       if (buf.length - off < 4 + HEAD) break;
       const dv = new DataView(buf.buffer, buf.byteOffset + off);
       const n = dv.getUint32(0, true);
-      if (n > 64 * 1024 * 1024) throw new Error(`frame too large: ${n}`);
+      if (n < HEAD || n > 64 * 1024 * 1024) throw new Error(`bad frame length: ${n}`);
       if (buf.length - off - 4 < n) break;
       onFrame(buf.subarray(off + 4, off + 4 + n));
       off += 4 + n;

@@ -60,16 +60,13 @@ impl<'a> Visit<'a> for Called {
     }
 }
 
-/// Distinct host-implemented calls used by one file, sorted.
-pub fn required_host_calls(path: &Path, src: &str) -> Result<Vec<String>, String> {
+/// Unresolved free identifiers (plus `declare` types), excluding JS/Bun/web built-ins.
+/// A call to one of these is a host call; a bare value use of one fails closed in awaitify.
+pub(crate) fn unresolved_names(path: &Path, src: &str) -> Result<HashSet<String>, String> {
     let alloc = Allocator::default();
     let program = ast::parse(&alloc, path, src)?;
-
-    let mut called = Called::default();
-    called.visit_program(&program);
-
     let sem = SemanticBuilder::new().build(&program);
-    let mut hosty: HashSet<String> = sem
+    let mut names: HashSet<String> = sem
         .semantic
         .scoping()
         .root_unresolved_references()
@@ -77,14 +74,22 @@ pub fn required_host_calls(path: &Path, src: &str) -> Result<Vec<String>, String
         .map(|k| k.as_str().to_string())
         .collect();
     for stmt in &program.body {
-        declare_names(stmt, &mut hosty);
+        declare_names(stmt, &mut names);
     }
+    names.retain(|n| !is_builtin(n));
+    Ok(names)
+}
 
-    let mut out: Vec<String> = called
-        .names
-        .into_iter()
-        .filter(|n| hosty.contains(n) && !is_builtin(n))
-        .collect();
+/// Distinct host-implemented calls used by one file, sorted.
+pub fn required_host_calls(path: &Path, src: &str) -> Result<Vec<String>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+
+    let mut called = Called::default();
+    called.visit_program(&program);
+    let hosty = unresolved_names(path, src)?;
+
+    let mut out: Vec<String> = called.names.into_iter().filter(|n| hosty.contains(n)).collect();
     out.sort();
     out.dedup();
     Ok(out)

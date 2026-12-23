@@ -33,7 +33,6 @@ struct FnInfo {
     file: usize,
     /// `Function` / arrow span start: identifies the node, and doubles as the insert point
     span: u32,
-    name: Option<String>,
     is_async: bool,
     is_generator: bool,
     /// Has a `function` keyword, so `async ` can be inserted in front of it
@@ -93,9 +92,12 @@ struct Collector<'a> {
     value_uses: Vec<(usize, String, u32, usize)>,
     /// `(file, object, property, property_span_start, line)` for non-called member accesses
     member_uses: Vec<(usize, String, String, u32, usize)>,
-    /// Lexical binding names per enclosing scope (module scope is index 0). Import bindings are
-    /// intentionally excluded so passing an imported async function as a value is still caught.
-    scopes: Vec<HashSet<String>>,
+    /// Lexical binding names per enclosing scope (module scope is index 0), with a flag marking
+    /// bindings introduced by a function declaration or a function/arrow expression. Import
+    /// bindings are intentionally excluded so passing an imported async function as a value is caught.
+    scopes: Vec<HashMap<String, bool>>,
+    /// Whether the binding currently being visited is initialized to a function expression.
+    decl_fn: bool,
     /// Local names destructured out of a namespace import (`const { leaf } = u`), which also must
     /// be checked when used as values even though they are lexical bindings.
     ns_bound: HashSet<String>,
@@ -118,7 +120,6 @@ impl<'a> Visit<'a> for Collector<'a> {
         self.fns.push(FnInfo {
             file: self.file,
             span: f.span.start,
-            name: f.id.as_ref().map(|i| i.name.to_string()),
             is_async: f.r#async,
             is_generator: f.r#generator,
             can_async: seg.starts_with("function"),
@@ -126,7 +127,12 @@ impl<'a> Visit<'a> for Collector<'a> {
             needs_async: false,
         });
         self.stack.push(idx);
-        self.scopes.push(HashSet::new());
+        if let Some(id) = &f.id {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(id.name.to_string(), true);
+            }
+        }
+        self.scopes.push(HashMap::new());
         walk::walk_function(self, f, flags);
         self.scopes.pop();
         self.stack.pop();
@@ -137,7 +143,6 @@ impl<'a> Visit<'a> for Collector<'a> {
         self.fns.push(FnInfo {
             file: self.file,
             span: f.span.start,
-            name: None,
             is_async: f.r#async,
             is_generator: false,
             can_async: true,
@@ -149,7 +154,7 @@ impl<'a> Visit<'a> for Collector<'a> {
         if let Some(e) = f.body.as_expression() {
             self.allow(e);
         }
-        self.scopes.push(HashSet::new());
+        self.scopes.push(HashMap::new());
         walk::walk_arrow_function_expression(self, f);
         self.scopes.pop();
         self.stack.pop();
@@ -165,6 +170,20 @@ impl<'a> Visit<'a> for Collector<'a> {
                         format!("{}.{}", obj.name, m.property.name),
                         e.span.start,
                         Some((obj.name.to_string(), m.property.name.to_string())),
+                    ))
+                } else {
+                    None
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let (Expression::Identifier(obj), Some(prop)) =
+                    (&m.object, static_prop_name(&m.expression))
+                {
+                    self.callee_spans.insert(m.expression.span().start);
+                    Some((
+                        format!("{}.{}", obj.name, prop),
+                        e.span.start,
+                        Some((obj.name.to_string(), prop)),
                     ))
                 } else {
                     None
@@ -210,21 +229,24 @@ impl<'a> Visit<'a> for Collector<'a> {
 
     fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(id.name.to_string());
+            scope.insert(id.name.to_string(), self.decl_fn);
         }
         walk::walk_binding_identifier(self, id);
     }
 
     fn visit_block_statement(&mut self, b: &BlockStatement<'a>) {
-        self.scopes.push(HashSet::new());
+        self.scopes.push(HashMap::new());
         walk::walk_block_statement(self, b);
         self.scopes.pop();
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        let is_local = self.scopes.iter().any(|s| s.contains(id.name.as_str()));
-        let is_ns_bound = self.ns_bound.contains(id.name.as_str());
-        if !self.callee_spans.contains(&id.span.start) && (!is_local || is_ns_bound) {
+        let binding = self.scopes.iter().rev().find_map(|s| s.get(id.name.as_str()).copied());
+        let check = match binding {
+            Some(is_fn) => is_fn || self.ns_bound.contains(id.name.as_str()),
+            None => true, // imports and unresolved free identifiers
+        };
+        if !self.callee_spans.contains(&id.span.start) && check {
             let line = line_of(self.src, id.span.start);
             self.value_uses
                 .push((self.file, id.name.to_string(), id.span.start, line));
@@ -247,7 +269,10 @@ impl<'a> Visit<'a> for Collector<'a> {
         if let Some(init) = &d.init {
             self.allow(init);
         }
+        let prev = self.decl_fn;
+        self.decl_fn = d.init.as_ref().and_then(fn_expr_span).is_some();
         walk::walk_variable_declarator(self, d);
+        self.decl_fn = prev;
     }
 
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
@@ -456,6 +481,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let mut defaults: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
     let mut export_refs: Vec<HashSet<u32>> = vec![HashSet::new(); sources.len()];
     let mut ns_bound: Vec<HashSet<String>> = vec![HashSet::new(); sources.len()];
+    let mut fn_binds: HashMap<(usize, u32), String> = HashMap::new();
+    let mut unresolved: Vec<HashSet<String>> = Vec::with_capacity(sources.len());
 
     for (i, src) in sources.iter().enumerate() {
         let alloc = Allocator::default();
@@ -470,6 +497,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut defaults[i],
             &mut export_refs[i],
         );
+        collect_fn_binds(&program, i, &mut fn_binds);
         collect_ns_destructuring(
             &program,
             &paths[i],
@@ -477,6 +505,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut imported[i],
             &mut ns_bound[i],
         )?;
+        unresolved.push(hostcalls::unresolved_names(&paths[i], src)?);
     }
 
     // 2. Collect functions, calls and awaitable positions
@@ -501,7 +530,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             callee_spans: HashSet::new(),
             value_uses: Vec::new(),
             member_uses: Vec::new(),
-            scopes: vec![HashSet::new()],
+            scopes: vec![HashMap::new()],
+            decl_fn: false,
             ns_bound: ns_bound[i].clone(),
         };
         c.visit_program(&program);
@@ -634,6 +664,20 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
 
     // 4b. A function that reaches a host call must be called, not passed around: a consumer
     //     (`arr.map(f)`, `setTimeout(f, 0)`, `const cb = f`, `arr.map(ns.f)`) would receive a Promise.
+    //     Resolve local names by function span so anonymous arrows / named function expressions are
+    //     covered too, and fail closed on unresolved identifiers used as values (a host shim or an
+    //     unknown global would otherwise surface as a Promise or a runtime ReferenceError).
+    let mut local_fn_names: HashMap<(usize, u32), String> = fn_binds;
+    for (i, map) in locals.iter().enumerate() {
+        for (name, span) in map {
+            local_fn_names.entry((i, *span)).or_insert_with(|| name.clone());
+        }
+    }
+    let async_local_names: HashSet<(usize, String)> = fns
+        .iter()
+        .filter(|f| f.needs_async)
+        .filter_map(|f| local_fn_names.get(&(f.file, f.span)).map(|n| (f.file, n.clone())))
+        .collect();
     for (file, name, start, line) in &value_uses {
         if export_refs[*file].contains(start)
             || namespaces[*file].contains_key(name)
@@ -641,12 +685,15 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         {
             continue;
         }
-        let is_async_fn = fns
-            .iter()
-            .any(|f| f.file == *file && f.needs_async && f.name.as_deref() == Some(name.as_str()));
-        if is_async_fn {
+        if async_local_names.contains(&(*file, name.clone())) {
             return Err(format!(
                 "{}:{line}: `{name}` reaches a host call and therefore becomes async, but it is used as a value here; a consumer would get a Promise — call it at the call site instead",
+                paths[*file].display()
+            ));
+        }
+        if unresolved[*file].contains(name) {
+            return Err(format!(
+                "{}:{line}: `{name}` is unresolved and used as a value; declare it or call it inside an exported function instead",
                 paths[*file].display()
             ));
         }
@@ -670,11 +717,17 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         }
     }
     for (file, obj, prop, _start, line) in &member_uses {
-        let Some(target) = namespaces[*file].get(obj).and_then(|p| file_of.get(p)) else {
+        let (target, exported) = if let Some(p) = namespaces[*file].get(obj) {
+            (p, prop.as_str())
+        } else if let Some(p) = defaults[*file].get(obj) {
+            (p, "default")
+        } else {
             continue;
         };
-        let Some(&fi) = exports[*target].get(prop).and_then(|pos| index.get(&(*target, *pos)))
-        else {
+        let Some(ti) = file_of.get(target).copied() else {
+            continue;
+        };
+        let Some(&fi) = exports[ti].get(exported).and_then(|pos| index.get(&(ti, *pos))) else {
             continue;
         };
         if fns[fi].needs_async {
@@ -704,16 +757,12 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
                         inserts.push((end, ">"));
                     }
                 }
-                if let Some(n) = &f.name {
-                    awakened.insert((i, n.clone()));
-                } else {
-                    // Arrow / function expressions have no `FnInfo.name`: map the rewritten
-                    // function's span back to every export bound to it (including aliases and
-                    // `export default`) so the generated wrapper is async, not sync.
-                    for (export_name, pos) in &exports[i] {
-                        if *pos == f.span {
-                            awakened.insert((i, export_name.clone()));
-                        }
+                // Map the rewritten function's span back to every export bound to it (including
+                // aliases, `export default`, named function expressions and parenthesized arrows),
+                // so the generated wrapper is async, not sync.
+                for (export_name, pos) in &exports[i] {
+                    if *pos == f.span {
+                        awakened.insert((i, export_name.clone()));
                     }
                 }
             }
@@ -771,15 +820,10 @@ fn collect_names(
             }
             Statement::VariableDeclaration(d) => {
                 for decl in &d.declarations {
-                    if let (BindingPattern::BindingIdentifier(id), Some(init)) =
-                        (&decl.id, &decl.init)
+                    if let (BindingPattern::BindingIdentifier(id), Some(pos)) =
+                        (&decl.id, decl.init.as_ref().and_then(fn_expr_span))
                     {
-                        if matches!(
-                            init,
-                            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                        ) {
-                            locals.insert(id.name.to_string(), init.span().start);
-                        }
+                        locals.insert(id.name.to_string(), pos);
                     }
                 }
             }
@@ -793,17 +837,11 @@ fn collect_names(
                     }
                     Declaration::VariableDeclaration(d) => {
                         for decl in &d.declarations {
-                            if let (BindingPattern::BindingIdentifier(id), Some(init)) =
-                                (&decl.id, &decl.init)
+                            if let (BindingPattern::BindingIdentifier(id), Some(pos)) =
+                                (&decl.id, decl.init.as_ref().and_then(fn_expr_span))
                             {
-                                if matches!(
-                                    init,
-                                    Expression::ArrowFunctionExpression(_)
-                                        | Expression::FunctionExpression(_)
-                                ) {
-                                    locals.insert(id.name.to_string(), init.span().start);
-                                    exports.insert(id.name.to_string(), init.span().start);
-                                }
+                                locals.insert(id.name.to_string(), pos);
+                                exports.insert(id.name.to_string(), pos);
                             }
                         }
                     }
@@ -863,6 +901,38 @@ fn collect_names(
             _ => {}
         }
     }
+}
+
+/// Span of an arrow / function expression after stripping wrapping parentheses.
+fn fn_expr_span(e: &Expression<'_>) -> Option<u32> {
+    let e = unparen(e);
+    match e {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+            Some(e.span().start)
+        }
+        _ => None,
+    }
+}
+
+/// Map every `const name = (...) => ...` / `function expr` binding (including nested scopes) to
+/// the function's span, so a function turned async can still be found by the value-use check.
+fn collect_fn_binds(program: &Program<'_>, file: usize, out: &mut HashMap<(usize, u32), String>) {
+    struct Binds<'a> {
+        file: usize,
+        out: &'a mut HashMap<(usize, u32), String>,
+    }
+    impl<'a> Visit<'a> for Binds<'_> {
+        fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
+            if let (BindingPattern::BindingIdentifier(id), Some(pos)) =
+                (&d.id, d.init.as_ref().and_then(fn_expr_span))
+            {
+                self.out.insert((self.file, pos), id.name.to_string());
+            }
+            walk::walk_variable_declarator(self, d);
+        }
+    }
+    let mut v = Binds { file, out };
+    v.visit_program(program);
 }
 
 /// Resolve `const { leaf, other: alias } = ns` (namespace destructuring) into regular imported
@@ -985,6 +1055,23 @@ fn source_of(s: &StringLiteral<'_>) -> String {
     s.value.as_str().unwrap_or_default().to_string()
 }
 
+/// Static property name of `obj["leaf"]` / `obj['leaf']`; anything dynamic fails closed at the call site.
+fn static_prop_name<'a>(e: &Expression<'a>) -> Option<String> {
+    let Expression::StringLiteral(s) = unparen(e) else {
+        return None;
+    };
+    Some(s.value.as_str().unwrap_or_default().to_string())
+}
+
+/// Strip parentheses so `const f = ((k) => ...)` and `export const f = ((k) => ...)` are seen as functions.
+fn unparen<'a, 'b>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    let mut cur = e;
+    while let Expression::ParenthesizedExpression(p) = cur {
+        cur = &p.expression;
+    }
+    cur
+}
+
 fn resolve_target(
     file: usize,
     name: &str,
@@ -1025,6 +1112,13 @@ mod tests {
         std::fs::write(&p, src).unwrap();
         let paths = vec![std::fs::canonicalize(&p).unwrap()];
         plan(&paths, &[src.to_string()]).expect("plan")
+    }
+
+    fn one_err(dir: &Path, name: &str, src: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, src).unwrap();
+        let paths = vec![std::fs::canonicalize(&p).unwrap()];
+        plan(&paths, &[src.to_string()]).expect_err("must fail closed")
     }
 
     #[test]
@@ -1355,6 +1449,81 @@ mod tests {
         assert!(!p.sources[0].contains("Promise<Promise<"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("await hostGet(m)"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn anonymous_arrow_used_as_value_fails_closed() {
+        let d = tmp("anonval");
+        let src = "const cb = (k: string): string => hostGet(k);\n\
+                   export function top(k: string): string {\n\
+                   \x20 const arr = [k];\n\
+                   \x20 return arr.map(cb)[0];\n\
+                   }\n";
+        let err = one_err(&d, "a.ts", src);
+        assert!(err.contains("`cb` reaches a host call") && err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn function_expression_and_parenthesized_arrow_exports_are_awakened() {
+        let d = tmp("fnexp");
+        let src = "export const readHost = function named(k: string): string { return hostGet(k); };\n\
+                   export const parenthesized = ((k: string): string => hostGet(k));\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.awakened.contains(&(0, "readHost".to_string())), "{:?}", p.awakened);
+        assert!(p.awakened.contains(&(0, "parenthesized".to_string())), "{:?}", p.awakened);
+        assert!(!p.awakened.iter().any(|(_, n)| n == "named"), "{:?}", p.awakened);
+        let alloc = Allocator::default();
+        ast::parse(&alloc, &d.join("a.ts"), &p.sources[0])
+            .expect("rewritten source must still parse");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn computed_namespace_member_call_propagates_await() {
+        let d = tmp("compns");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string { return hostGet(k); }\n";
+        let sa = "import * as u from \"./util\";\n\
+                  export function top(k: string): string {\n\
+                  \x20 return u[\"leaf\"](k);\n\
+                  }\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![std::fs::canonicalize(&util).unwrap(), std::fs::canonicalize(&a).unwrap()];
+        let p = plan(&paths, &[su.to_string(), sa.to_string()]).expect("plan");
+        assert!(p.sources[1].contains("async function top"), "{}", p.sources[1]);
+        assert!(p.sources[1].contains("await u[\"leaf\"](k)"), "{}", p.sources[1]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn default_import_member_as_value_fails_closed() {
+        let d = tmp("defval");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export default function leaf(k: string): string { return hostGet(k); }\n";
+        let sa = "import u from \"./util\";\n\
+                  export function top(k: string): string {\n\
+                  \x20 const arr = [k];\n\
+                  \x20 return arr.map(u.leaf)[0];\n\
+                  }\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![std::fs::canonicalize(&util).unwrap(), std::fs::canonicalize(&a).unwrap()];
+        let err = plan(&paths, &[su.to_string(), sa.to_string()]).unwrap_err();
+        assert!(err.contains("`u.leaf` reaches a host call") && err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unresolved_identifier_used_as_value_fails_closed() {
+        let d = tmp("unresval");
+        let src = "export function getFn() { return hostGet; }\n";
+        let err = one_err(&d, "a.ts", src);
+        assert!(err.contains("`hostGet` is unresolved") && err.contains("used as a value"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

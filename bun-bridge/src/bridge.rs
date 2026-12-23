@@ -121,6 +121,8 @@ pub struct Bridge {
     peer: Arc<Peer>,
     child: Child,
     shm_path: Option<PathBuf>,
+    /// Only the default, library-generated arena is unlinked on drop; a caller-supplied path may be shared.
+    owns_shm: bool,
     writer_stop: Arc<Notify>,
     _reader: Option<std::thread::JoinHandle<()>>,
     _writer: Option<std::thread::JoinHandle<()>>,
@@ -175,7 +177,8 @@ impl Bridge {
             return Err(BridgeError::ChildMissing(cfg.child.clone()));
         }
 
-        // 1. Arena: the parent creates it, the child joins
+        // 1. Arena: the parent creates it, the child joins. Only a library-generated arena is unlinked.
+        let user_shm = cfg.shm_path.is_some();
         let shm_path = cfg.shm_path.clone().unwrap_or_else(default_shm_path);
         if let Some(dir) = shm_path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -187,6 +190,9 @@ impl Bridge {
                     "[bun-bridge] shm unavailable at {}: {e} (strings and bytes cannot be transferred)",
                     shm_path.display()
                 );
+                if !user_shm {
+                    let _ = std::fs::remove_file(&shm_path);
+                }
                 None
             }
         };
@@ -195,7 +201,6 @@ impl Bridge {
         let mut cmd = Command::new(&cfg.child);
         cmd.args(&cfg.args)
             .env("RPC_SHM", &shm_path)
-            .env("RPC_SHM_JOIN", "1")
             .env("RPC_SHM_SLOT", cfg.shm_slot.to_string())
             .env("RPC_SHM_COUNT", cfg.shm_count.to_string())
             .stdin(Stdio::piped())
@@ -205,6 +210,13 @@ impl Bridge {
             } else {
                 Stdio::null()
             });
+        // Only tell the child to join an arena that actually exists; otherwise it would
+        // treat its own `ShmArena.open` failure as the cause and hide the parent's real error.
+        if shm.is_some() {
+            cmd.env("RPC_SHM_JOIN", "1");
+        } else {
+            cmd.env_remove("RPC_SHM_JOIN");
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -219,7 +231,15 @@ impl Bridge {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().map_err(BridgeError::Spawn)?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if !user_shm {
+                    let _ = std::fs::remove_file(&shm_path);
+                }
+                return Err(BridgeError::Spawn(e));
+            }
+        };
         let child_out = child.stdout.take().expect("stdout piped");
         let child_in = child.stdin.take().expect("stdin piped");
 
@@ -239,6 +259,7 @@ impl Bridge {
             peer,
             child,
             shm_path: Some(shm_path),
+            owns_shm: !user_shm,
             writer_stop,
             _reader: Some(reader),
             _writer: Some(writer),
@@ -327,8 +348,10 @@ impl Drop for Bridge {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        if let Some(p) = self.shm_path.take() {
-            let _ = std::fs::remove_file(p);
+        if self.owns_shm {
+            if let Some(p) = self.shm_path.take() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
