@@ -203,3 +203,31 @@ fn js_without_jsdoc_reports_the_file_and_line() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn host_calls_are_collected_from_bare_identifiers() {
+    let root = tempdir("hostcalls");
+    std::fs::write(
+        root.join("src/a.ts"),
+        "declare const hostLog: (m: string) => Promise<string>;\n\
+         export async function ping(s: string): Promise<string> {\n\
+         \x20 const t = s.trim().toUpperCase();\n\
+         \x20 hostLog(t);\n\
+         \x20 notifyHost(t);\n\
+         \x20 return t;\n\
+         }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+
+    // JS/Bun built-ins and locally declared names are not host calls
+    assert_eq!(art.host_calls, vec!["hostLog".to_string(), "notifyHost".to_string()]);
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("const HOST_CALLS: string[] = [\"hostLog\", \"notifyHost\"];"), "{entry}");
+    assert!(entry.contains("expects: HOST_CALLS"), "{entry}");
+    assert!(entry.contains("(globalThis as any)[n] = "), "{entry}");
+}

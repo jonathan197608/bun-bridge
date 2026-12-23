@@ -87,7 +87,7 @@ Build::new("src/bridge")     // 子目录一样有效
 
 ## 内部导出不进桥
 
-一个 export **被扫描集合里的其他文件 import** 时，它属于内部实现，不注册成方法：
+`import` / 再导出语句从 **oxc AST** 读取，注释、字符串、`import type` 都无需特殊处理。一个 export **被扫描集合里的其他文件 import** 时，它属于内部实现，不注册成方法：
 
 ```ts
 // src/util.ts —— 被 api.ts import，所以是内部函数
@@ -110,6 +110,46 @@ export function add(a: number, b: number): number { return helper(a + b) }
 - `Build::expose_internal(true)` 可以把它们全部重新暴露。
 - 构建期不打印任何提示：藏起来就是既定行为，不是异常。需要核对的 build script 可以读 `Artifact::hidden` 拿到被剔除的名单。
 - 另一种做法是改名：真要给 Rust 调用，就别让同目录其他文件 import 它，或者把它挪出入口目录。
+
+## 宿主调用：子端裸调用回 Rust
+
+判定基于 **oxc AST + 语义作用域**（不做文本扫描），因此变量遮蔽、提升、块级作用域都是精确的。满足全部条件时，扫描到的调用被判定为**必须由 Rust 端实现**：
+
+- 被调方是裸标识符后紧跟 `(`（不是 `x.f(...)` / `x?.f(...)`）；
+- 不在 JS/Bun 内建白名单（`JSON`、`Object`、`String`、`Math`、`console`、`Bun`、`process`、`Buffer`、`Array`、`Promise` 等）；
+- 不是本文件声明的名字——但 `declare const f` / `declare function f` 例外，它只是类型声明，真实值来自宿主。
+
+```ts
+// src/api.ts
+declare const hostLog: (m: string) => Promise<string>;   // 只有类型，值由 Rust 提供
+export async function ping(s: string): Promise<string> {
+  const t = s.trim().toUpperCase();                       // 内建方法，不算宿主调用
+  return await hostLog(t);                                // 宿主调用
+}
+```
+
+构建期把这些名字写进生成的 entry，装一个 `globalThis` 垫片把调用转成 `ep.call(name, args)`，并把名单作为 `expects` 传给端点：
+
+```ts
+const HOST_CALLS: string[] = ["hostLog"];
+const ep = new RpcEndpoint(..., { ..., expects: HOST_CALLS });
+for (const n of HOST_CALLS) {
+  (globalThis as any)[n] = (...a: any[]) => ep.call(n, a);
+}
+```
+
+启动协商时，子端逐个核对宿主声明的方法表；缺了只告警，不致命：
+
+```
+[rpc] WARNING: host does not implement 1 required method(s): hostLog; calls to them will fail
+```
+
+Rust 端按普通方法实现即可（`peer.register("hostLog", "s", "s", ...)`）。约束：
+
+- 垫片在模块求值之后才安装，**宿主函数必须在函数体内调用**，不能写在模块顶层；
+- 宿主调用天然异步，返回 `Promise`，需要 `await`（或在 `async` 函数里直接 return）；
+- 裸调用按名字直接匹配，不带任何前缀，所以 Rust 的方法名要与源码里的标识符完全一致；
+- `Artifact::host_calls` 暴露收集到的名单（已排序去重），供 build script 断言。
 
 ## 类型映射（子端扫描规则）
 

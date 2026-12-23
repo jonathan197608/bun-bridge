@@ -7,11 +7,13 @@ use std::path::Path;
 /// Write `<out>/entry.ts`.
 ///
 /// - `entry_files`: user TS files (absolute), imported in order as `m0, m1, ...`
+/// - `host_calls`: bare calls the scanner classified as host-implemented (routed via globalThis)
 /// - `runtime`: protocol runtime copied into OUT_DIR (wire/rpc/shm/methods)
 pub fn emit_entry(
     out: &Path,
     entry_files: &[std::path::PathBuf],
     fns: &[(usize, FnSig)],
+    host_calls: &[String],
 ) -> std::io::Result<std::path::PathBuf> {
     let mut s = String::with_capacity(4096);
     s.push_str(
@@ -38,12 +40,23 @@ pub fn emit_entry(
          \x20 } catch (e) {\n\
          \x20   log(\"shm unavailable:\", (e as Error).message);\n\
          \x20 }\n\
-         }\n\
-         \n\
-         const ep = new RpcEndpoint(\n\
+         }");
+
+    let host_list = host_calls
+        .iter()
+        .map(|n| json_str(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(s, "const HOST_CALLS: string[] = [{host_list}];");
+    s.push_str(
+        "const ep = new RpcEndpoint(\n\
          \x20 { write: (b) => Bun.stdout.write(b) },\n\
-         \x20 { name: \"bun-child\", shm: arena, idStart: 2, defaultTimeoutMs: TIMEOUT_MS },\n\
-         );\n\n",
+         \x20 { name: \"bun-child\", shm: arena, idStart: 2, defaultTimeoutMs: TIMEOUT_MS, expects: HOST_CALLS },\n\
+         );\n\
+         // Free calls the host implements (not JS/Bun built-ins, not local): route them over the bridge\n\
+         for (const n of HOST_CALLS) {\n\
+         \x20 (globalThis as any)[n] = (...a: any[]) => ep.call(n, a);\n\
+         }\n\n",
     );
 
     if fns.is_empty() {

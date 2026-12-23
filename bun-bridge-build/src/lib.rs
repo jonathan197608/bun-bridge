@@ -15,7 +15,9 @@
 //! so user code only needs `Bridge::start()`.
 
 pub mod bun;
+mod ast;
 pub mod codegen;
+pub mod hostcalls;
 pub mod imports;
 pub mod scan;
 
@@ -34,6 +36,8 @@ pub enum Error {
     Scan(scan::ScanError),
     /// A method name belongs to exactly one side; two exports of the same name in one file also count
     Duplicate(String),
+    /// A source file did not parse (fail the build instead of dropping methods or host calls)
+    Parse(String),
     /// Name or signature too long: the HI length field is u16, so reject it at build time instead of truncating on the wire
     NameTooLong(String),
     Bun(bun::BunError),
@@ -49,6 +53,7 @@ impl fmt::Display for Error {
             ),
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Scan(e) => write!(f, "scan: {e}"),
+            Error::Parse(s) => write!(f, "parse: {s}"),
             Error::NameTooLong(n) => write!(f, "{n}"),
             Error::Duplicate(n) => write!(
                 f,
@@ -90,6 +95,9 @@ pub struct Artifact {
     pub methods: Vec<FnSig>,
     /// Methods that were dropped because another file in the scan set imports them
     pub hidden: Vec<String>,
+    /// Bare calls the scanner classified as host-implemented (sorted, deduplicated).
+    /// The Rust side must declare every one of them; the child warns at startup about the rest.
+    pub host_calls: Vec<String>,
     /// bun target, e.g. `bun-linux-x64`
     pub target: String,
     /// Whether compilation was skipped because of `BUN_BRIDGE_SKIP=1`
@@ -277,14 +285,22 @@ impl Build {
         let internals = if self.expose_internal {
             std::collections::HashSet::new()
         } else {
-            imports::referenced(&canon)?
+            imports::referenced(&canon).map_err(Error::Parse)?
         };
 
         let mut all: Vec<(usize, FnSig)> = Vec::new();
         let mut hidden: Vec<String> = Vec::new();
+        let mut host_calls: Vec<String> = Vec::new();
         for (idx, (e, base)) in files.iter().enumerate() {
             let abs = std::path::absolute(e).unwrap_or_else(|_| e.clone());
             let fns = scan::scan_file(&abs)?;
+            // Collect host calls before the export check: a file with no exports may still call out
+            let src = std::fs::read_to_string(&abs)?;
+            for n in hostcalls::required_host_calls(&abs, &src).map_err(Error::Parse)? {
+                if !host_calls.contains(&n) {
+                    host_calls.push(n);
+                }
+            }
             if fns.is_empty() {
                 eprintln!(
                     "[bun-bridge] warn: no exported functions in {} (skipped)",
@@ -336,13 +352,14 @@ impl Build {
         // Internal exports are dropped silently: that is the documented contract, not a problem to
         // report. Build scripts that care can read `Artifact::hidden`.
         hidden.sort();
+        host_calls.sort();
 
         // 3. Emit the entry
         let entries_abs: Vec<PathBuf> = files
             .iter()
             .map(|(e, _)| std::path::absolute(e).unwrap_or_else(|_| e.clone()))
             .collect();
-        let entry_ts = codegen::emit_entry(&out, &entries_abs, &all)?;
+        let entry_ts = codegen::emit_entry(&out, &entries_abs, &all, &host_calls)?;
 
         let target = self
             .target
@@ -384,6 +401,7 @@ impl Build {
             entries: entries_abs,
             methods: all.into_iter().map(|(_, f)| f).collect(),
             hidden,
+            host_calls,
             target,
             skipped: skip_compile,
         })

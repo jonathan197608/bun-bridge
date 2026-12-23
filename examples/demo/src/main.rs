@@ -13,6 +13,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Startup: shm defaults to 128 MiB x 12 slots, enough for 100 MB strings at some concurrency
     let bridge = Bridge::start_at_with_setup(bun_bridge::child!(), |peer| {
         // Names must not clash with the child (hard rule); the child owns add/upper/..., so this one is log
+        // Implements a bare call made by the child (api.ts calls `hostLog` without declaring it);
+        // the build classifies it as host-implemented and the child checks it at negotiation
+        peer.register(
+            "hostLog",
+            "s",
+            "s",
+            handler(|(msg,): (String,), _peer| async move {
+                Ok(Out::Val(json!(format!("host saw {} bytes", msg.len()))))
+            }),
+        );
         peer.register(
             "log",
             "s",
@@ -56,6 +66,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A method from the second file (extra.ts), pulled in by the directory scan
     let rv = bridge.call("extra.reverse", json!(["bun-bridge"])).await?;
     println!("reverse = {}", rv.as_str().unwrap_or_default());
+
+    // A bare call in the child routed back to a Rust method, with no explicit bridge code
+    let hs = bridge.call("api.askHost", json!(["hi host"])).await?;
+    println!("askHost = {}", hs.as_str().unwrap_or_default());
 
     // Plain JavaScript (plain/text.js): the signature comes from the JSDoc above each export
     let plain = bridge.call("plain.text.shout", json!(["plain js"])).await?;

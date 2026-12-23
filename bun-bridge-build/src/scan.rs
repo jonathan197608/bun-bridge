@@ -508,7 +508,7 @@ fn simplify(t: &str) -> String {
 }
 
 /// Blank out comments, strings and template literals (keeping length and newlines)
-fn strip_comments_and_strings(src: &str) -> String {
+pub(crate) fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = vec![b' '; b.len()];
     let mut i = 0usize;

@@ -69,6 +69,11 @@ export interface RpcOptions {
   slotWaitMs?: number;
   /** Slots reserved on the request side for responses (default 2) */
   slotReserve?: number;
+  /**
+   * Host-side methods this program is known to require (bare calls that are not JS/Bun
+   * built-ins and not declared locally). Checked once against the peer table after HI.
+   */
+  expects?: string[];
 }
 
 export class RpcEndpoint {
@@ -162,6 +167,14 @@ export class RpcEndpoint {
     }
     const { table, idx } = buildIndex(mine, peer);
     console.error(`[rpc] method table negotiated: ${table.length} → ${JSON.stringify(table)}`);
+    // Completeness check: every bare call the scanner classified as host-implemented must be
+    // declared by the peer. Missing ones are reported, not fatal - the call fails when it happens.
+    const missing = (this.opts.expects ?? []).filter((n) => !peer.some((e) => e.name === n));
+    if (missing.length) {
+      console.error(
+        `[rpc] WARNING: host does not implement ${missing.length} required method(s): ${missing.join(", ")}; calls to them will fail`,
+      );
+    }
     this.table = table;
     this.idx = idx;
     this.ready = true;

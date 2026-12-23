@@ -40,3 +40,12 @@ export async function callParent(who: string): Promise<string> {
   const r = await ep.call("log", [`hello from child, ${who}`]);
   return typeof r === "string" ? r : JSON.stringify(r);
 }
+
+// A bare call that is neither a JS/Bun built-in nor declared in this repo: the scanner classifies
+// it as host-implemented, and the generated entry routes it over the bridge via a globalThis shim.
+// Call it inside a function (the shim is installed after module evaluation).
+declare const hostLog: (msg: string) => Promise<string>;
+
+export async function askHost(msg: string): Promise<string> {
+  return await hostLog(msg);
+}

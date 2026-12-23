@@ -1,0 +1,239 @@
+//! Host-call detection: a bare call in the child's sources that is neither a JS/Bun built-in nor
+//! bound anywhere in the file must be implemented by the Rust host. Resolution is done on the AST
+//! plus the semantic scopes, so shadowing, hoisting and block scopes need no heuristics.
+//!
+//! `declare const f` / `declare function f` are types only (no runtime value), so those names stay
+//! host calls even though the binder gives them a symbol.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::SemanticBuilder;
+
+use crate::ast;
+
+/// JS / Bun / web globals: calling them is not a host call. Members (`x.trim()`) never reach here.
+const BUILTINS: &[&str] = &[
+    // language
+    "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "Date",
+    "Error", "EvalError", "FinalizationRegistry", "Float32Array", "Float64Array", "Function",
+    "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "JSON", "Map", "Math", "NaN",
+    "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp",
+    "Set", "String", "Symbol", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI",
+    "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis",
+    "isFinite", "isNaN", "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
+    // node / bun runtime
+    "Bun", "Buffer", "Deno", "process", "require", "module", "exports", "__dirname", "__filename",
+    // web platform
+    "AbortController", "AbortSignal", "Blob", "CompressionStream", "Crypto", "CryptoKey",
+    "DecompressionStream", "Event", "EventSource", "EventTarget", "File", "FileReader", "FormData",
+    "Headers", "MessageChannel", "MessagePort", "Performance", "ReadableStream", "Request",
+    "Response", "TextDecoder", "TextEncoder", "TransformStream", "URL", "URLSearchParams",
+    "WebSocket", "WritableStream", "atob", "btoa", "clearInterval", "clearTimeout", "console",
+    "crypto", "fetch", "performance", "queueMicrotask", "setImmediate", "setInterval", "setTimeout",
+];
+
+/// Names called in the file whose callee is a plain identifier
+#[derive(Default)]
+struct Called {
+    names: Vec<String>,
+}
+
+impl<'a> Visit<'a> for Called {
+    fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = &e.callee {
+            self.names.push(id.name.to_string());
+        }
+        walk::walk_call_expression(self, e);
+    }
+}
+
+/// Distinct host-implemented calls used by one file, sorted.
+pub fn required_host_calls(path: &Path, src: &str) -> Result<Vec<String>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+
+    let mut called = Called::default();
+    called.visit_program(&program);
+
+    let sem = SemanticBuilder::new().build(&program);
+    let mut hosty: HashSet<String> = sem
+        .semantic
+        .scoping()
+        .root_unresolved_references()
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .collect();
+    for stmt in &program.body {
+        declare_names(stmt, &mut hosty);
+    }
+
+    let mut out: Vec<String> = called
+        .names
+        .into_iter()
+        .filter(|n| hosty.contains(n) && !BUILTINS.contains(&n.as_str()))
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// `declare const f` / `declare function f`: no runtime binding, so the host provides it
+fn declare_names(stmt: &Statement<'_>, out: &mut HashSet<String>) {
+    match stmt {
+        Statement::VariableDeclaration(d) if d.declare => {
+            for decl in &d.declarations {
+                binding_names(&decl.id, out);
+            }
+        }
+        Statement::FunctionDeclaration(f) if f.declare => {
+            if let Some(id) = &f.id {
+                out.insert(id.name.to_string());
+            }
+        }
+        Statement::ExportDeclaration(e) => decl_names(&e.declaration, out),
+        Statement::ExportDefaultDeclaration(e) => {
+            if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+                if f.declare {
+                    if let Some(id) = &f.id {
+                        out.insert(id.name.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decl_names(decl: &Declaration<'_>, out: &mut HashSet<String>) {
+    match decl {
+        Declaration::VariableDeclaration(d) if d.declare => {
+            for d in &d.declarations {
+                binding_names(&d.id, out);
+            }
+        }
+        Declaration::FunctionDeclaration(f) if f.declare => {
+            if let Some(id) = &f.id {
+                out.insert(id.name.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn binding_names(p: &BindingPattern<'_>, out: &mut HashSet<String>) {
+    match p {
+        BindingPattern::BindingIdentifier(id) => {
+            out.insert(id.name.to_string());
+        }
+        BindingPattern::ObjectPattern(o) => {
+            for prop in &o.properties {
+                binding_names(&prop.value, out);
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in a.elements.iter().flatten() {
+                binding_names(el, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => binding_names(&a.left, out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn calls(src: &str) -> Vec<String> {
+        required_host_calls(&PathBuf::from("a.ts"), src).expect("parse")
+    }
+
+    #[test]
+    fn free_calls_are_host_calls() {
+        let src = r#"
+export function go(s: string): string {
+  const t = trimHost(s);
+  return notify(t);
+}
+"#;
+        assert_eq!(calls(src), vec!["notify".to_string(), "trimHost".to_string()]);
+    }
+
+    #[test]
+    fn local_functions_and_params_are_not_host_calls() {
+        let src = r#"
+function notify(x: string): string { return x; }
+const trimHost = (x: string) => x;
+export function go(s: string): string {
+  const local = (v: string) => v;
+  const shadow = (trimHost: (x: string) => string) => trimHost("inner");
+  return notify(trimHost(local(s))) + shadow((v) => v);
+}
+"#;
+        assert!(calls(src).is_empty(), "{:?}", calls(src));
+    }
+
+    #[test]
+    fn block_scope_shadowing_is_respected() {
+        let src = r#"
+export function go(): number {
+  {
+    let hostFn = () => 1;
+    hostFn();
+  }
+  hostFn();
+  return 0;
+}
+"#;
+        assert_eq!(calls(src), vec!["hostFn".to_string()]);
+    }
+
+    #[test]
+    fn builtins_and_members_are_ignored() {
+        let src = r#"
+export function go(s: string): number {
+  JSON.stringify(s);
+  Math.max(1, 2);
+  console.error(s);
+  s.trim().toUpperCase();
+  return parseInt(s, 10);
+}
+"#;
+        assert!(calls(src).is_empty(), "{:?}", calls(src));
+    }
+
+    #[test]
+    fn declare_keeps_it_a_host_call() {
+        let src = r#"
+declare const hostLog: (m: string) => Promise<string>;
+export async function ping(m: string): Promise<string> {
+  return await hostLog(m);
+}
+"#;
+        assert_eq!(calls(src), vec!["hostLog".to_string()]);
+    }
+
+    #[test]
+    fn exported_declare_is_a_host_call() {
+        let src = r#"
+export declare function hostRead(p: string): Promise<string>;
+export async function go(p: string): Promise<string> {
+  return await hostRead(p);
+}
+"#;
+        assert_eq!(calls(src), vec!["hostRead".to_string()]);
+    }
+
+    #[test]
+    fn cjk_names_work() {
+        let src = r#"
+export function 跑(): number { return 记录(1); }
+"#;
+        assert_eq!(calls(src), vec!["记录".to_string()]);
+    }
+}

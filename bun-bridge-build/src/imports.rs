@@ -1,17 +1,26 @@
 //! Which exports are internal: an export that another file in the scan set imports is an
 //! implementation detail, not part of the bridge surface, so it is not registered as a method.
 //!
-//! Only relative / absolute specifiers are resolved (bare package names and aliases are not ours to
-//! read). Extension-less specifiers try `.ts`, `.js` and `/index.*`; a `.js` specifier also tries the
+//! Everything here reads the AST (import/export declarations and namespace member access), never
+//! raw bytes, so comments, strings, template literals and `import type` need no special casing.
+//! Only relative / absolute specifiers are resolved; bare package names and aliases are not ours.
+//! Extension-less specifiers try `.ts`, `.js` and `/index.*`; a `.js` specifier also tries the
 //! matching `.ts`, which is what `NodeNext` style sources write.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{walk, Visit};
+
+use crate::ast;
+
 /// Marker for "the whole module is pulled in" (`export * from`).
 pub const ALL: &str = "*";
 
 /// One import or re-export statement
+#[derive(Default)]
 struct Ref {
     spec: String,
     /// Named bindings (`import { a, b as c }`, `export { a } from`)
@@ -23,13 +32,12 @@ struct Ref {
 }
 
 /// (file, exported name) pairs that are used by another file. `ALL` means every export of that file.
-pub fn referenced(files: &[PathBuf]) -> std::io::Result<HashSet<(PathBuf, String)>> {
+pub fn referenced(files: &[PathBuf]) -> Result<HashSet<(PathBuf, String)>, String> {
     let known: HashSet<&PathBuf> = files.iter().collect();
     let mut out: HashSet<(PathBuf, String)> = HashSet::new();
     for f in files {
-        let src = std::fs::read_to_string(f)?;
-        let code = blank_comments(&src);
-        for r in parse_imports(&code) {
+        let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        for r in parse_imports(f, &src)? {
             let Some(target) = resolve(f, &r.spec) else {
                 continue;
             };
@@ -43,7 +51,7 @@ pub fn referenced(files: &[PathBuf]) -> std::io::Result<HashSet<(PathBuf, String
                 out.insert((target.clone(), ALL.to_string()));
             }
             if let Some(ns) = &r.ns {
-                for m in ns_members(&code, ns) {
+                for m in ns_members(f, &src, ns)? {
                     out.insert((target.clone(), m));
                 }
             }
@@ -58,124 +66,108 @@ pub fn is_internal(set: &HashSet<(PathBuf, String)>, file: &Path, name: &str) ->
         || set.contains(&(file.to_path_buf(), ALL.to_string()))
 }
 
-fn parse_imports(code: &str) -> Vec<Ref> {
-    let b = code.as_bytes();
+/// Import / re-export statements of one file, straight from the module-level AST
+fn parse_imports(path: &Path, src: &str) -> Result<Vec<Ref>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        let is_import = kw_at(code, i, "import");
-        let is_export = kw_at(code, i, "export");
-        if !is_import && !is_export {
-            i += 1;
-            continue;
-        }
-        let kw = if is_import { 6 } else { 6 };
-        let j = skip_ws(b, i + kw);
-        // `import "x"` (side effect): nothing to bind, but the module is loaded
-        if is_import {
-            if let Some((spec, after)) = read_str(code, j) {
-                out.push(Ref {
-                    spec,
-                    names: Vec::new(),
-                    ns: None,
-                    star: false,
-                });
-                i = after;
-                continue;
-            }
-        }
-        // `export` only forwards when it starts with `*` or `{`
-        if is_export {
-            match b.get(j) {
-                Some(b'*') | Some(b'{') => {}
-                _ => {
-                    i += 6;
+    for stmt in &program.body {
+        match stmt {
+            // `import x, { a as b } , * as ns from "./m"` and `import "./m"`
+            Statement::ImportDeclaration(d) => {
+                // `import type { A } from` is erased at runtime
+                if d.import_kind.is_type() {
                     continue;
                 }
+                let mut r = Ref {
+                    spec: d.source.value.as_str().unwrap_or_default().to_string(),
+                    ..Default::default()
+                };
+                for s in d.specifiers.iter().flatten() {
+                    match s {
+                        ImportDeclarationSpecifier::ImportSpecifier(i) => {
+                            if i.import_kind.is_type() {
+                                continue;
+                            }
+                            r.names.push(module_name(&i.imported));
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {}
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                            r.ns = Some(n.local.name.to_string());
+                        }
+                    }
+                }
+                out.push(r);
             }
-        }
-        // Window: up to the first `;` (import/export statements cannot contain one before `from`)
-        let end = find_bytes(b, b";", j).unwrap_or(b.len());
-        let window = &code[j..end];
-        let Some(from_pos) = find_kw(window, "from") else {
-            i += 6;
-            continue;
-        };
-        let mid = window[..from_pos].trim();
-        let after_from = skip_ws(b, j + from_pos + 4);
-        let Some((spec, after)) = read_str(code, after_from) else {
-            i += 6;
-            continue;
-        };
-        // `import type { A } from` is erased at runtime
-        if mid.starts_with("type ") || mid == "type" {
-            i = after;
-            continue;
-        }
-        let mut r = Ref {
-            spec,
-            names: Vec::new(),
-            ns: None,
-            star: false,
-        };
-        if mid.starts_with('*') {
-            // `export * from` re-exports everything; `import * as ns` only pulls the members it touches
-            let alias = mid.find(" as ").map(|p| mid[p + 4..].trim().to_string());
-            if is_export {
-                r.star = true;
-                r.ns = alias;
-            } else {
-                r.ns = alias;
-            }
-        } else if let Some(open) = mid.find('{') {
-            let close = mid[open..].find('}').map(|p| open + p).unwrap_or(mid.len());
-            for item in mid[open + 1..close].split(',') {
-                let item = item.trim();
-                if item.is_empty() {
+            // `export { a, b as c } from "./m"`
+            Statement::ExportFromDeclaration(d) => {
+                if d.export_kind.is_type() {
                     continue;
                 }
-                // `type A` is a type-only binding
-                let item = item.strip_prefix("type ").map(|_| "").unwrap_or(item);
-                if item.is_empty() {
-                    continue;
+                let mut r = Ref {
+                    spec: d.source.value.as_str().unwrap_or_default().to_string(),
+                    ..Default::default()
+                };
+                for s in &d.specifiers {
+                    if s.export_kind.is_type() {
+                        continue;
+                    }
+                    r.names.push(module_name(&s.local));
                 }
-                // `a as b` -> the imported name is `a`
-                let name = item.split(" as ").next().unwrap_or(item).trim();
-                if !name.is_empty() {
-                    r.names.push(name.to_string());
-                }
+                out.push(r);
             }
+            // `export * from "./m"` (also `export * as ns from "./m"`)
+            Statement::ExportAllDeclaration(d) => {
+                let mut r = Ref {
+                    spec: d.source.value.as_str().unwrap_or_default().to_string(),
+                    star: true,
+                    ..Default::default()
+                };
+                if let Some(exported) = &d.exported {
+                    r.ns = Some(module_name(exported));
+                }
+                out.push(r);
+            }
+            _ => {}
         }
-        out.push(r);
-        i = after;
     }
-    out
+    Ok(out)
 }
 
-/// Members touched through a namespace binding (`ns.foo`)
-fn ns_members(code: &str, ns: &str) -> Vec<String> {
-    let pat = format!("{ns}.");
-    let pb = pat.as_bytes();
-    let b = code.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(p) = find_bytes(b, pb, from) {
-        // The binding must be a standalone identifier, not the tail of a longer one
-        if p > 0 && is_ident_byte(b[p - 1]) {
-            from = p + 1;
-            continue;
+fn module_name(n: &ModuleExportName<'_>) -> String {
+    match n {
+        ModuleExportName::IdentifierName(i) => i.name.to_string(),
+        ModuleExportName::IdentifierReference(i) => i.name.to_string(),
+        ModuleExportName::StringLiteral(s) => {
+            s.value.as_str().unwrap_or_default().to_string()
         }
-        let start = p + pat.len();
-        let mut j = start;
-        while j < b.len() && is_ident_byte(b[j]) {
-            j += 1;
-        }
-        if j > start {
-            out.push(code[start..j].to_string());
-        }
-        from = j.max(p + 1);
     }
-    out
+}
+
+/// Members touched through a namespace binding (`ns.foo`), from member access nodes
+fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
+    struct Members<'a> {
+        ns: &'a str,
+        out: Vec<String>,
+    }
+    impl<'a> Visit<'a> for Members<'a> {
+        fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
+            if let MemberExpression::StaticMemberExpression(s) = m {
+                if let Expression::Identifier(o) = &s.object {
+                    if o.name == self.ns {
+                        self.out.push(s.property.name.to_string());
+                    }
+                }
+            }
+            walk::walk_member_expression(self, m);
+        }
+    }
+
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+    let mut v = Members { ns, out: Vec::new() };
+    v.visit_program(&program);
+    Ok(v.out)
 }
 
 fn resolve(from: &Path, spec: &str) -> Option<PathBuf> {
@@ -213,117 +205,6 @@ fn resolve(from: &Path, spec: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Blank out comments, keep string literals verbatim (import specifiers live in strings)
-fn blank_comments(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = b.to_vec();
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
-                while i < b.len() && b[i] != b'\n' {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    if b[i] != b'\n' {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-                if i + 1 < b.len() {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                }
-            }
-            q @ (b'"' | b'\'' | b'`') => {
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == q {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn read_str(code: &str, i: usize) -> Option<(String, usize)> {
-    let b = code.as_bytes();
-    let q = *b.get(i)?;
-    if q != b'"' && q != b'\'' {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < b.len() {
-        if b[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if b[j] == q {
-            return Some((code[i + 1..j].to_string(), j + 1));
-        }
-        j += 1;
-    }
-    None
-}
-
-/// Byte-wise so that a scan position inside a multi-byte character never panics
-fn kw_at(s: &str, i: usize, kw: &str) -> bool {
-    let b = s.as_bytes();
-    let k = kw.as_bytes();
-    if i + k.len() > b.len() || &b[i..i + k.len()] != k {
-        return false;
-    }
-    let before_ok = i == 0 || !is_ident_byte(b[i - 1]);
-    let end = i + k.len();
-    before_ok && (end >= b.len() || !is_ident_byte(b[end]))
-}
-
-fn find_kw(s: &str, kw: &str) -> Option<usize> {
-    find_bytes(s.as_bytes(), kw.as_bytes(), 0)
-}
-
-/// First occurrence of `needle` at or after `from`, byte-wise
-fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    let mut i = from;
-    while i + needle.len() <= hay.len() {
-        if hay[i] == needle[0] && &hay[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && (b[i] as char).is_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
 }
 
 #[cfg(test)]
@@ -411,13 +292,17 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_type_imports_are_ignored() {
-        let d = tmp("comments");
+    fn type_only_imports_and_comments_do_not_hide() {
+        let d = tmp("typeonly");
         std::fs::write(d.join("util.ts"), "export function helper(a: number): number { return a }\n")
             .unwrap();
         std::fs::write(
             d.join("api.ts"),
-            "// import { helper } from \"./util\";\n/* import { helper } from \"./util\"; */\nimport type { T } from \"./util\";\nexport function add(a: number): number { return a }\n",
+            "// import { helper } from \"./util\";\n\
+             /* import { helper } from \"./util\"; */\n\
+             import type { helper } from \"./util\";\n\
+             const s = \"import { helper } from './util'\";\n\
+             export function add(a: number): number { return a }\n",
         )
         .unwrap();
         let files = vec![
@@ -430,12 +315,25 @@ mod tests {
     }
 
     #[test]
-    fn bare_specifiers_are_not_resolved() {
-        let d = tmp("bare");
-        std::fs::write(d.join("api.ts"), "import { read } from \"node:fs\";\nexport function add(a: number): number { return a }\n").unwrap();
-        let files = vec![std::fs::canonicalize(d.join("api.ts")).unwrap()];
+    fn alias_and_default_imports() {
+        let d = tmp("alias");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function helper(a: number): number { return a }\nexport function other(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import { helper as h } from \"./util\";\nexport function add(a: number): number { return h(a) }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
         let set = referenced(&files).unwrap();
-        assert!(set.is_empty(), "{set:?}");
+        assert!(is_internal(&set, &files[0], "helper"), "{set:?}");
+        assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

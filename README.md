@@ -84,7 +84,7 @@ Build::new("src/bridge")     // any subdirectory works the same way
 
 ## Internal exports stay out of the bridge
 
-An export that **another file in the scan set imports** is an implementation detail, so it is not registered as a method:
+Import and re-export statements are read from the **oxc AST**, so comments, strings and `import type` need no special handling. An export that **another file in the scan set imports** is an implementation detail, so it is not registered as a method:
 
 ```ts
 // src/util.ts -- imported by api.ts, so it is internal
@@ -107,6 +107,46 @@ export function add(a: number, b: number): number { return helper(a + b) }
 - `Build::expose_internal(true)` bridges everything again.
 - Nothing is logged: staying hidden is the documented behaviour. `Artifact::hidden` lists what was dropped, for build scripts that want to assert on it.
 - Renaming is the only other way out: if a helper must be callable from Rust, name it so no sibling imports it, or move it out of the entry directory.
+
+## Host calls: bare calls the child makes into Rust
+
+Detection runs on the **oxc AST with real semantic scopes** (no text scanning), so shadowing, hoisting and block scopes are exact. A call in the scanned sources is classified as **host-implemented** when all of these hold:
+
+- the callee is a bare identifier followed by `(` (not `x.f(...)` / `x?.f(...)`);
+- it is not a JS/Bun built-in (`JSON`, `Object`, `String`, `Math`, `console`, `Bun`, `process`, `Buffer`, `Array`, `Promise`, ...);
+- it is not declared in that file -- except `declare const f` / `declare function f`, which are types only and therefore stay host calls.
+
+```ts
+// src/api.ts
+declare const hostLog: (m: string) => Promise<string>;   // types only, value comes from Rust
+export async function ping(s: string): Promise<string> {
+  const t = s.trim().toUpperCase();                       // built-in: not a host call
+  return await hostLog(t);                                // host call
+}
+```
+
+The build writes those names into the generated entry, installs a `globalThis` shim that routes each one over the bridge (`ep.call(name, args)`), and passes the list to the endpoint as `expects`:
+
+```ts
+const HOST_CALLS: string[] = ["hostLog"];
+const ep = new RpcEndpoint(..., { ..., expects: HOST_CALLS });
+for (const n of HOST_CALLS) {
+  (globalThis as any)[n] = (...a: any[]) => ep.call(n, a);
+}
+```
+
+At startup negotiation the child checks every expected name against the methods the host declared. A missing one is reported, not fatal:
+
+```
+[rpc] WARNING: host does not implement 1 required method(s): hostLog; calls to them will fail
+```
+
+The Rust side implements it like any other method (`peer.register("hostLog", "s", "s", ...)`). Rules:
+
+- the shim is installed after module evaluation, so **call host functions inside a function body**, not at module top level;
+- a host call is asynchronous by nature: it returns a `Promise`, so `await` it (or return it from an `async` function);
+- a bare call is resolved by name with no prefix, so the Rust method name must equal the identifier used in the source;
+- `Artifact::host_calls` exposes the collected list, sorted and deduplicated, for build scripts that want to assert on it.
 
 ## Type mapping (child-side scanning)
 
