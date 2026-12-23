@@ -896,6 +896,9 @@ fn collect_export_namespaces(
 ) {
     for stmt in &program.body {
         if let Statement::ExportAllDeclaration(d) = stmt {
+            if d.export_kind.is_type() {
+                continue;
+            }
             if let Some(exported) = &d.exported {
                 if let Some(target) =
                     imports::resolve(path, d.source.value.as_str().unwrap_or_default())
@@ -1666,6 +1669,29 @@ mod tests {
         let p = plan(&paths, &[su.to_string(), sa.to_string(), sb.to_string()]).unwrap();
         assert!(p.sources[2].contains("export async function top"), "{}", p.sources[2]);
         assert!(p.sources[2].contains("await u.leaf(k)"), "{}", p.sources[2]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn type_only_export_star_as_is_not_a_runtime_namespace() {
+        let d = tmp("typestaras");
+        let u = d.join("u.ts");
+        let a = d.join("a.ts");
+        let b = d.join("b.ts");
+        let su = "export function leaf(k: string): string { return hostGet(k); }\n";
+        let sa = "export type * as u from \"./u\";\n";
+        let sb = "import { u } from \"./a\";\nexport function top(k: string): string { return u.leaf(k); }\n";
+        for (p, s) in [(&u, su), (&a, sa), (&b, sb)] {
+            std::fs::write(p, s).unwrap();
+        }
+        let paths = [&u, &a, &b]
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap())
+            .collect::<Vec<_>>();
+        let p = plan(&paths, &[su.to_string(), sa.to_string(), sb.to_string()]).expect("plan");
+        assert!(!p.sources[2].contains("await u.leaf"), "type-only namespace is not a runtime callee: {}", p.sources[2]);
+        assert!(!p.sources[2].contains("async function top"), "{}", p.sources[2]);
+        assert!(p.awakened.contains(&(0, "leaf".to_string())));
         let _ = std::fs::remove_dir_all(&d);
     }
 

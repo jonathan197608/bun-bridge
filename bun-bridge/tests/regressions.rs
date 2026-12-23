@@ -511,3 +511,60 @@ async fn duplicate_hi_fails_closed() {
         "a second HI must close the channel instead of re-mapping in-flight mi values"
     );
 }
+
+#[tokio::test]
+async fn shared_string_and_bytes_slot_is_acked_only_after_handler() {
+    let path = "/tmp/bb-regress-shared-slot.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 64, 4).unwrap());
+    let peer_shm = Arc::new(Shm::open(path).unwrap());
+    let (slot, _) = peer_shm.alloc_write(b"AB").unwrap();
+    let (peer, mut rx) = Peer::new("server", 16, Some(shm.clone()), 2);
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate2 = gate.clone();
+    peer.register(
+        "m",
+        "sy",
+        "v",
+        Arc::new(move |_p, _peer| {
+            let gate = gate2.clone();
+            Box::pin(async move {
+                while !gate.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                Ok(Out::Val(serde_json::Value::Null))
+            })
+        }),
+    )
+    .unwrap();
+    peer.dispatch(wire::build_hi(&[]).unwrap()[4..].to_vec());
+    let mut vals = vec![0u8; 16];
+    vals[0..4].copy_from_slice(&slot.to_le_bytes());
+    vals[4..8].copy_from_slice(&2u32.to_le_bytes());
+    vals[8..12].copy_from_slice(&slot.to_le_bytes());
+    vals[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let req = wire::build_call(wire::KIND_REQ, 0, 7, &[wire::AT_S, wire::AT_Y], &vals).unwrap();
+    peer.dispatch(req[4..].to_vec());
+
+    // The slot is also referenced by AT.Y, so the handler still holds a view into it.
+    let early = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
+    assert!(early.is_err(), "a shared AT.S/AT.Y slot must not be ACKed before the handler returns");
+    gate.store(true, std::sync::atomic::Ordering::Release);
+
+    let mut acked = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let frame = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap();
+        if frame[4] == wire::KIND_ACK {
+            acked = wire::parse_ack(&frame[4..]);
+            break;
+        }
+    }
+    assert_eq!(acked, vec![slot], "shared slot must be ACKed once after the handler returns");
+    peer_shm.release(slot);
+    assert_eq!(peer_shm.free_count(), 4, "peer must reclaim the shared slot after ACK");
+    drop(peer);
+    drop(shm);
+    drop(peer_shm);
+    let _ = std::fs::remove_file(path);
+}

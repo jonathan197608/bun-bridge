@@ -280,11 +280,18 @@ export class RpcEndpoint {
     const dv = new DataView(body.buffer, body.byteOffset);
     const p: any[] = new Array(n);
     const deferred: number[] = []; // every shm slot in this frame: ACKed on error, byte args on success
-    const immediate: number[] = []; // string args: freed as soon as decoding finishes
+    const immediate: number[] = []; // string args used by one argument only: freed after decoding
     // Claim all shm slots up front so a decode error returns slots of arguments we have not reached.
+    const seen = new Set<number>();
+    const shared = new Set<number>();
     for (let i = 0; i < n; i++) {
       const t = types[i];
-      if (t === AT.S || t === AT.Y) deferred.push(dv.getUint32(valsOff + 8 * i, true));
+      if (t === AT.S || t === AT.Y) {
+        const slot = dv.getUint32(valsOff + 8 * i, true);
+        deferred.push(slot);
+        if (seen.has(slot)) shared.add(slot); // another argument still holds a view into this slot
+        seen.add(slot);
+      }
     }
     // One slot must be ACKed once even if a frame references it in several arguments.
     const uniqueDeferred = [...new Set(deferred)];
@@ -316,7 +323,9 @@ export class RpcEndpoint {
             fail("s not utf-8");
             return;
           }
-          immediate.push(slot);
+          // Only free a string slot immediately when no other argument holds a view into it;
+          // otherwise the peer could reuse the slot while an AT.Y argument is still in use.
+          if (!shared.has(slot)) immediate.push(slot);
           break;
         }
         case AT.Y: {
@@ -526,7 +535,9 @@ export class RpcEndpoint {
     if (this.closed) return;
     if (!this.ready) {
       // Notifying before negotiation finishes: wait one turn instead of dropping it
-      void this.awaitReady(this.opts.defaultTimeoutMs ?? 20_000).then(() => this.notify(method, params));
+      void this.awaitReady(this.opts.defaultTimeoutMs ?? 20_000)
+        .then(() => this.notify(method, params))
+        .catch(() => {}); // handshake failure already rejects pending calls; never raise an unhandled rejection
       return;
     }
     const mi = this.idx.get(method);
@@ -736,11 +747,15 @@ export class RpcEndpoint {
       blob = rv.bytes;
     } else if (rv !== null && rv !== undefined) {
       rkind = RT.J;
-      blob = JSON.stringify(rv);
+      const text = JSON.stringify(rv);
+      if (text === undefined) throw new RpcError("bad response: value is not JSON-serializable");
+      blob = text;
     }
     let slot = 0;
     let len = 0;
-    if (blob) {
+    // `blob` can be an empty string or empty Uint8Array: RT.S/RT.B still require a real slot,
+    // otherwise the peer would ACK slot 0 (which may be in use) on a zero-length response.
+    if (blob !== null) {
       if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
       const descs = await this.allocSlots([blob], "resp");
       if (this.closed) {

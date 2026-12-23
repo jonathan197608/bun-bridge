@@ -893,17 +893,23 @@ impl Peer {
         let types = &body[types_at..types_at + n];
         // Claim every shm slot in this frame up front: if any argument fails to decode,
         // `dispatch` ACKs all of them instead of leaking slots from unvisited arguments.
+        let mut seen = std::collections::HashSet::new();
+        let mut shared = std::collections::HashSet::new();
         for i in 0..n {
             if matches!(types[i], wire::AT_S | wire::AT_Y) {
                 let off = vals + 8 * i;
-                deferred.push(u32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+                let slot = u32::from_le_bytes(body[off..off + 4].try_into().unwrap());
+                deferred.push(slot);
+                if !seen.insert(slot) {
+                    shared.insert(slot); // another argument (possibly AT_Y) still holds a view
+                }
             }
         }
         // One slot must be ACKed once even if a frame references it in several arguments.
         deferred.sort_unstable();
         deferred.dedup();
         let mut strings: Vec<u32> = Vec::new();
-        let res = self.decode_args_inner(body, types, &mut strings);
+        let res = self.decode_args_inner(body, types, &shared, &mut strings);
         match res {
             Ok(v) => {
                 deferred.retain(|s| !strings.contains(s));
@@ -918,6 +924,7 @@ impl Peer {
         &self,
         body: &[u8],
         types: &[u8],
+        shared: &std::collections::HashSet<u32>,
         strings: &mut Vec<u32>,
     ) -> Result<Value, RpcErr> {
         let n = types.len();
@@ -939,7 +946,11 @@ impl Peer {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|e| RpcErr::msg(format!("s not utf-8: {e}")))?
                         .to_owned();
-                    strings.push(slot);
+                    // Only free a string slot immediately when no other argument holds a view into it;
+                    // otherwise the peer could reuse the slot while an AT_Y argument is still in use.
+                    if !shared.contains(&slot) {
+                        strings.push(slot);
+                    }
                     out.push(Value::String(text));
                 }
                 wire::AT_Y => {

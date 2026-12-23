@@ -186,26 +186,25 @@ export function encHi(entries: SigEntry[]): Uint8Array {
   return out;
 }
 
+/** Parse a HI body; throws on truncation or invalid UTF-8, matching Rust's parse_hi fail-close. */
 export function readHi(body: Uint8Array): SigEntry[] {
+  if (body.byteLength < HEAD + 2) throw new Error("truncated hi frame");
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const n = dv.getUint16(HEAD, true);
-  const dec = new TextDecoder();
+  const dec = new TextDecoder("utf-8", { fatal: true });
   const out: SigEntry[] = [];
   let o = HEAD + 2;
+  const take = (): string => {
+    if (o + 2 > body.byteLength) throw new Error("truncated hi frame");
+    const len = dv.getUint16(o, true);
+    o += 2;
+    if (o + len > body.byteLength) throw new Error("truncated hi frame");
+    const s = dec.decode(body.subarray(o, o + len));
+    o += len;
+    return s;
+  };
   for (let i = 0; i < n; i++) {
-    const nl = dv.getUint16(o, true);
-    o += 2;
-    const name = dec.decode(body.subarray(o, o + nl));
-    o += nl;
-    const pl = dv.getUint16(o, true);
-    o += 2;
-    const params = dec.decode(body.subarray(o, o + pl));
-    o += pl;
-    const rl = dv.getUint16(o, true);
-    o += 2;
-    const ret = dec.decode(body.subarray(o, o + rl));
-    o += rl;
-    out.push({ name, params, ret });
+    out.push({ name: take(), params: take(), ret: take() });
   }
   return out;
 }

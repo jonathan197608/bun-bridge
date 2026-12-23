@@ -88,6 +88,9 @@ fn export_namespace_stars(path: &Path, src: &str) -> Result<Vec<(String, PathBuf
     let mut out = Vec::new();
     for stmt in &program.body {
         if let Statement::ExportAllDeclaration(d) = stmt {
+            if d.export_kind.is_type() {
+                continue;
+            }
             if let Some(exported) = &d.exported {
                 if let Some(target) =
                     resolve(path, d.source.value.as_str().unwrap_or_default())
@@ -156,8 +159,11 @@ fn parse_imports(path: &Path, src: &str) -> Result<Vec<Ref>, String> {
                 }
                 out.push(r);
             }
-            // `export * from "./m"` or `export * as ns from "./m"`
+            // `export * from "./m"` or `export * as ns from "./m"` (`export type *` is erased)
             Statement::ExportAllDeclaration(d) => {
+                if d.export_kind.is_type() {
+                    continue;
+                }
                 let mut r = Ref {
                     spec: d.source.value.as_str().unwrap_or_default().to_string(),
                     star: d.exported.is_none(),
@@ -510,6 +516,23 @@ mod tests {
         assert!(is_internal(&set, &files[0], "leaf"), "{set:?}");
         assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
         assert!(is_internal(&set, &files[1], "u"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn type_only_star_reexport_does_not_hide_runtime_exports() {
+        let d = tmp("typestar");
+        std::fs::write(d.join("a.ts"), "export function one(a: number): number { return a }\n")
+            .unwrap();
+        std::fs::write(d.join("index.ts"), "export type * from \"./a\";\n").unwrap();
+        std::fs::write(d.join("ns.ts"), "export type * as u from \"./a\";\n").unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("a.ts")).unwrap(),
+            std::fs::canonicalize(d.join("index.ts")).unwrap(),
+            std::fs::canonicalize(d.join("ns.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(!is_internal(&set, &files[0], "one"), "type-only star must not hide runtime exports: {set:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

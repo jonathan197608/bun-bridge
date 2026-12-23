@@ -19,7 +19,8 @@ export function buildIndex(
   const names = new Set<string>();
   for (const e of a) names.add(e.name);
   for (const e of b) names.add(e.name);
-  const table = [...names].sort();
+  // `mi` is u16; match Rust build_index by truncating instead of wrapping into index 0.
+  const table = [...names].sort().slice(0, 0xffff);
   const idx = new Map<string, number>();
   table.forEach((n, i) => idx.set(n, i));
   return { table, idx };
