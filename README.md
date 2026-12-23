@@ -148,6 +148,26 @@ The Rust side implements it like any other method (`peer.register("hostLog", "s"
 - a bare call is resolved by name with no prefix, so the Rust method name must equal the identifier used in the source;
 - `Artifact::host_calls` exposes the collected list, sorted and deduplicated, for build scripts that want to assert on it.
 
+### Awaiting is mandatory
+
+A host call is a round trip, so it always returns a `Promise`. Only four use sites are accepted; anything else would silently operate on the Promise object, so the **build fails** with `file:line:column`:
+
+| use site | build |
+|---|---|
+| `await hostLog(x)` | ok |
+| `return hostLog(x)` inside an `async` function | ok |
+| `hostLog(x).then(...)` / `.catch(...)` / `.finally(...)` | ok |
+| `hostLog(x);` as a statement of its own (fire and forget) | ok |
+| `const r = hostLog(x)` / `if (hostLog(x))` / `String(hostLog(x))` / `hostLog(hostRead(x))` | **error** |
+
+Measured behaviour without `await` (Bun 1.5.0): `typeof hostLog(x)` gives `"object"`, `String(hostLog(x))` gives `"[object Promise]"` — wrong values, no error. A dropped Promise that the host answers with an error surfaces as an uncaught rejection on stderr; the child keeps running and later calls still work.
+
+Declare the host function as returning a `Promise` so the editor catches this too:
+
+```ts
+declare const hostLog: (m: string) => Promise<string>;
+```
+
 ## Type mapping (child-side scanning)
 
 Types come from an inline annotation in `.ts`, or from the JSDoc block above the export in `.js`.

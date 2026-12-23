@@ -3,7 +3,7 @@ members = ["bun-bridge", "bun-bridge-build", "examples/demo", "examples/bench"]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"

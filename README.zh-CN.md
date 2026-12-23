@@ -151,6 +151,26 @@ Rust 端按普通方法实现即可（`peer.register("hostLog", "s", "s", ...)`�
 - 裸调用按名字直接匹配，不带任何前缀，所以 Rust 的方法名要与源码里的标识符完全一致；
 - `Artifact::host_calls` 暴露收集到的名单（已排序去重），供 build script 断言。
 
+### await 是硬要求
+
+宿主调用是一次跨进程往返，必然返回 `Promise`。只接受下面四种用法，其余一律**构建期失败**并给出 `文件:行:列`：
+
+| 写法 | 构建 |
+|---|---|
+| `await hostLog(x)` | 通过 |
+| `async` 函数里 `return hostLog(x)` | 通过 |
+| `hostLog(x).then(...)` / `.catch(...)` / `.finally(...)` | 通过 |
+| 单独一条语句 `hostLog(x);`（不管返回值） | 通过 |
+| `const r = hostLog(x)` / `if (hostLog(x))` / `String(hostLog(x))` / `hostLog(hostRead(x))` | **报错** |
+
+不写 `await` 的实测后果（Bun 1.5.0）：`typeof hostLog(x)` 得到 `"object"`，`String(hostLog(x))` 得到 `"[object Promise]"`——拿到的是错误值，且不报错。丢弃返回值而宿主返回错误时，会以未捕获拒绝打到 stderr，子端不退出、后续调用正常。
+
+建议把宿主函数声明成返回 `Promise`，编辑器也能同步报错：
+
+```ts
+declare const hostLog: (m: string) => Promise<string>;
+```
+
 ## 类型映射（子端扫描规则）
 
 类型来源：`.ts` 取内联注解，`.js` 取紧邻导出上方的 JSDoc。

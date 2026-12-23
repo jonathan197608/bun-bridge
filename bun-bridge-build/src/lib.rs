@@ -36,6 +36,8 @@ pub enum Error {
     Scan(scan::ScanError),
     /// A method name belongs to exactly one side; two exports of the same name in one file also count
     Duplicate(String),
+    /// A host call whose value is used without awaiting it (it would silently be a Promise)
+    Unawaited(String),
     /// A source file did not parse (fail the build instead of dropping methods or host calls)
     Parse(String),
     /// Name or signature too long: the HI length field is u16, so reject it at build time instead of truncating on the wire
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Scan(e) => write!(f, "scan: {e}"),
             Error::Parse(s) => write!(f, "parse: {s}"),
+            Error::Unawaited(s) => write!(f, "{s}"),
             Error::NameTooLong(n) => write!(f, "{n}"),
             Error::Duplicate(n) => write!(
                 f,
@@ -296,7 +299,21 @@ impl Build {
             let fns = scan::scan_file(&abs)?;
             // Collect host calls before the export check: a file with no exports may still call out
             let src = std::fs::read_to_string(&abs)?;
-            for n in hostcalls::required_host_calls(&abs, &src).map_err(Error::Parse)? {
+            let hc = hostcalls::required_host_calls(&abs, &src).map_err(Error::Parse)?;
+            if let Some(m) = hc.unawaited.first() {
+                return Err(Error::Unawaited(format!(
+                    "{}:{}:{}: host call `{}` is not awaited — a host call is a round trip and returns a Promise, \
+                     so use `await {}()`, `return {}()` inside an async function, `{}()...then(...)`, or a statement on its own",
+                    abs.display(),
+                    m.line,
+                    m.column,
+                    m.name,
+                    m.name,
+                    m.name,
+                    m.name
+                )));
+            }
+            for n in hc.names {
                 if !host_calls.contains(&n) {
                     host_calls.push(n);
                 }
