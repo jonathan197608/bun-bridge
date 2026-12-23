@@ -954,6 +954,15 @@ impl Peer {
                     out.push(Value::String(text));
                 }
                 wire::AT_Y => {
+                    // Validate the peer slot now, matching ts/rpc.ts: an out-of-range byte slot
+                    // must fail the frame instead of reaching a handler as a broken `{"blob":...}`.
+                    let shm = self
+                        .shm
+                        .as_ref()
+                        .ok_or_else(|| RpcErr::msg("bytes but no shm"))?;
+                    if shm.view(slot, len).is_none() {
+                        return Err(RpcErr::msg("bad bytes slot"));
+                    }
                     out.push(json!({ "blob": [slot, len] }));
                 }
                 wire::AT_N => {
@@ -1197,7 +1206,10 @@ mod tests {
 
     #[tokio::test]
     async fn decode_args_dedups_repeated_slots() {
-        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        let path = "/tmp/bb-regress-dedup-y.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+        let (peer, _rx) = Peer::new("test", 4, Some(shm), 1);
         let mut vals = vec![0u8; 16];
         vals[0..4].copy_from_slice(&1u32.to_le_bytes());
         vals[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -1214,5 +1226,24 @@ mod tests {
         let v = peer.decode_args(&h, &frame[4..], &mut deferred).unwrap();
         assert_eq!(v, json!([{"blob": [1, 0]}, {"blob": [1, 0]}]));
         assert_eq!(deferred, vec![1], "one slot must be ACKed once");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn decode_args_rejects_out_of_range_byte_slot() {
+        let path = "/tmp/bb-regress-bad-y.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+        let (peer, _rx) = Peer::new("test", 4, Some(shm), 1);
+        let mut vals = vec![0u8; 8];
+        vals[0..4].copy_from_slice(&9999u32.to_le_bytes());
+        vals[4..8].copy_from_slice(&16u32.to_le_bytes());
+        let frame = wire::build_call(wire::KIND_REQ, 0, 1, &[wire::AT_Y], &vals).unwrap();
+        let h = wire::parse_hdr(&frame[4..]).unwrap();
+        let mut deferred = Vec::new();
+        let err = peer.decode_args(&h, &frame[4..], &mut deferred).unwrap_err();
+        assert!(err.message.contains("bad bytes slot"), "{}", err.message);
+        assert_eq!(deferred, vec![9999]);
+        let _ = std::fs::remove_file(path);
     }
 }

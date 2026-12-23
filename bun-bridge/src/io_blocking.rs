@@ -50,6 +50,7 @@ pub fn read_body_sync<R: std::io::Read>(r: &mut R) -> std::io::Result<Option<Vec
 /// The only writer: batching + raw write, so frames never interleave and syscalls stay few.
 /// `stop` lets the owner drop the child's stdin promptly on shutdown (EOF -> child exits cleanly).
 pub fn spawn_writer<W: Write + Send + 'static>(
+    peer: Arc<Peer>,
     mut out: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
     stop: Arc<Notify>,
@@ -77,7 +78,13 @@ pub fn spawn_writer<W: Write + Send + 'static>(
                             break; // do not write too much at once; let the peer drain
                         }
                     }
-                    if out.write_all(&buf).is_err() | out.flush().is_err() {
+                    // Try flush even after a failed write, as before; but propagate the failure so
+                    // pending calls fail fast and reserved slots are reclaimed instead of hanging
+                    // until the timeout while the dead writer silently drops outgoing frames.
+                    let write_err = out.write_all(&buf).is_err();
+                    let flush_err = out.flush().is_err();
+                    if write_err || flush_err {
+                        peer.shutdown(if write_err { "write error" } else { "flush error" });
                         break;
                     }
                 }
@@ -85,6 +92,35 @@ pub fn spawn_writer<W: Write + Send + 'static>(
             });
         })
         .expect("spawn writer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenPipe;
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated child stdin close",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_failure_shuts_down_peer() {
+        let (peer, rx) = Peer::new("test", 4, None, 1);
+        let stop = Arc::new(Notify::new());
+        let t = spawn_writer(peer.clone(), BrokenPipe, rx, stop.clone());
+        peer.start(); // enqueues HI, which triggers the failing write
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), peer.wait_ready()).await;
+        assert!(matches!(res, Ok(Err(e)) if e.message.contains("channel closed")));
+        t.join().unwrap();
+    }
 }
 
 /// Reader thread: split frames and dispatch. Responses are handled in place (no hop);

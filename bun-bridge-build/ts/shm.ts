@@ -120,10 +120,15 @@ export class ShmArena {
         );
       }
       console.error(`[shm] ${mb(avail)} available: slot count ${n} -> ${fit}`);
-      n = Math.min(fit, MAX_SLOTS);
+      // Re-apply the u32 offset cap after the avail clamp; otherwise a large avail with a
+      // large slotSize can push bOff past 2^32 and truncate hdr.writeUInt32LE / SIGBUS.
+      n = Math.min(fit, MAX_SLOTS, Math.max(1, Math.floor((LIMIT - HEADER_LEN) / (2 * slotSize))));
     }
     count = n;
     const size = roundUp(HEADER_LEN + 2 * slotSize * count, 4096);
+    if (size > LIMIT) {
+      throw new Error(`shm size ${mb(size)} exceeds the u32 offset limit: shrink RPC_SHM_SLOT`);
+    }
     // Only the 64-byte header needs writing: openArena already ftruncate'd the file to `size`
     // (sparse, matching Rust). Allocating/writing the full `size` here would double peak memory
     // and fill tmpfs eagerly (3 GiB with the default 128 MiB x 12 settings).

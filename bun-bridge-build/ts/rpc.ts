@@ -203,8 +203,7 @@ export class RpcEndpoint {
     this.table = table;
     this.idx = idx;
     this.ready = true;
-    for (const w of this.readyWaiters) w(true);
-    this.readyWaiters = [];
+    for (const w of this.readyWaiters.splice(0)) w(true);
   }
 
   /** Read loop. It must run on its own and never await a business handler */
@@ -832,6 +831,9 @@ export class RpcEndpoint {
       p.settle(() => p.rej(err));
     }
     this.pending.clear();
+    // Wake handshake waiters too: EOF before HI must not leave waitReady()/call() hanging
+    // until the timeout (matching Rust's `ready.send(2)` in `fail_all`).
+    for (const w of this.readyWaiters.splice(0)) w(false);
     // Wake slot waiters immediately instead of leaving them until slotWaitMs expires.
     for (const w of this.slotWaiters.splice(0)) w(false);
   }

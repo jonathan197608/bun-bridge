@@ -212,10 +212,16 @@ impl Shm {
                 slot_count,
                 fit
             );
-            slot_count = fit.min(MAX_SLOTS);
+            // Re-apply the u32 offset cap: a large `avail` with a large slot_size could otherwise
+            // make `fit.min(MAX_SLOTS)` exceed LIMIT and truncate the header offsets written below.
+            let by_limit = ((LIMIT - HEADER_LEN) / 2 / slot_size).max(1);
+            slot_count = fit.min(MAX_SLOTS).min(by_limit);
         }
         let len = Self::file_len(slot_size, slot_count)
             .ok_or_else(|| bad_shm("shm size overflow"))?;
+        if len > LIMIT {
+            return Err(bad_shm("shm size exceeds u32 offset limit: shrink RPC_SHM_SLOT"));
+        }
         let f = open_arena(path, len)?;
 
         let mut map = unsafe { MmapOptions::new().len(len).map_mut(&f)? };

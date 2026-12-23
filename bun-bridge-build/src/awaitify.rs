@@ -325,8 +325,18 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_for_statement(&mut self, s: &ForStatement<'a>) {
+        // `for (hostInit(); ...; hostStep())`: both init (when it is a bare expression rather
+        // than a declaration, so no VariableDeclarator visits it) and update are awaitable.
+        if let Some(init) = &s.init {
+            if let Some(e) = init.as_expression() {
+                self.allow(e);
+            }
+        }
         if let Some(test) = &s.test {
             self.allow(test);
+        }
+        if let Some(update) = &s.update {
+            self.allow(update);
         }
         walk::walk_for_statement(self, s);
     }
@@ -2007,6 +2017,17 @@ mod tests {
         let paths = vec![std::fs::canonicalize(&a).unwrap(), std::fs::canonicalize(&b).unwrap()];
         let p = plan(&paths, &[sa.to_string(), sb.to_string()]).expect("plan");
         assert!(p.sources[0].contains("async function read"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn for_init_and_update_host_calls_are_awaited() {
+        let d = tmp("forinit");
+        let src = "export function f(): void { for (hostInit(); false; hostStep()) { break; } }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("for (await hostInit(); false; await hostStep())"), "{}", p.sources[0]);
+        assert_eq!(p.awaits, 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

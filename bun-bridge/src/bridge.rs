@@ -267,7 +267,7 @@ impl Bridge {
             f(&peer);
         }
         let writer_stop = Arc::new(Notify::new());
-        let writer = io_blocking::spawn_writer(child_in, out_rx, writer_stop.clone());
+        let writer = io_blocking::spawn_writer(peer.clone(), child_in, out_rx, writer_stop.clone());
         let reader = io_blocking::spawn_reader(peer.clone(), child_out);
         peer.start(); // send HI: each side declares its method table
 
