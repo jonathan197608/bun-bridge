@@ -537,6 +537,11 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let mut fn_binds: HashMap<(usize, u32), String> = HashMap::new();
     let mut unresolved: Vec<HashSet<String>> = Vec::with_capacity(sources.len());
     let mut export_ns: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
+    // `export { a as b } from "./m"`: exported name -> (target module, source export name)
+    let mut reexports: Vec<HashMap<String, (PathBuf, String)>> =
+        vec![HashMap::new(); sources.len()];
+    // `export * from "./m"`: modules whose runtime exports are re-exported by this file
+    let mut star_reexports: Vec<Vec<PathBuf>> = vec![Vec::new(); sources.len()];
 
     for (i, src) in sources.iter().enumerate() {
         let alloc = Allocator::default();
@@ -551,6 +556,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &mut defaults[i],
             &mut export_refs[i],
         );
+        collect_reexports(&program, &paths[i], &mut reexports[i], &mut star_reexports[i]);
         collect_export_namespaces(&program, &paths[i], &mut export_ns[i]);
         collect_fn_binds(&program, i, &mut fn_binds);
         collect_ns_destructuring(
@@ -650,7 +656,16 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
                 } else {
                     "default"
                 };
-                let Some(pos) = exports[ti].get(exported).copied() else {
+                let target_fn = resolve_export(
+                    ti,
+                    exported,
+                    &exports,
+                    &reexports,
+                    &star_reexports,
+                    &file_of,
+                    &index,
+                );
+                let Some(target_fn) = target_fn else {
                     // A namespace/default member call we cannot resolve could reach a host call.
                     return Err(format!(
                         "{}:{}:{}: cannot resolve `{}.{}` to an exported function; awaitify fails closed instead of emitting a silent Promise",
@@ -661,7 +676,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
                         prop
                     ));
                 };
-                s.target = index.get(&(ti, pos)).copied();
+                s.target = Some(target_fn);
                 continue;
             }
         }
@@ -672,6 +687,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             &exports,
             &imported,
             &defaults,
+            &reexports,
+            &star_reexports,
             &file_of,
             &index,
         );
@@ -688,11 +705,15 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
                     .or_else(|| defaults[s.file].get(obj))
                     .and_then(|t| file_of.get(t).copied())
                     .map(|ti| {
-                        exports[ti].values().any(|pos| {
-                            index
-                                .get(&(ti, *pos))
-                                .is_some_and(|&fi| fns[fi].needs_async)
-                        })
+                        any_export_needs_async(
+                            ti,
+                            &fns,
+                            &exports,
+                            &reexports,
+                            &star_reexports,
+                            &file_of,
+                            &index,
+                        )
                     })
                     .unwrap_or(false)
             } else {
@@ -792,8 +813,15 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         let Some(ti) = file_of.get(target).copied() else {
             continue;
         };
-        let Some(&pos) = exports[ti].get(exported).and_then(|p| index.get(&(ti, *p)))
-        else {
+        let Some(pos) = resolve_export(
+            ti,
+            exported,
+            &exports,
+            &reexports,
+            &star_reexports,
+            &file_of,
+            &index,
+        ) else {
             continue;
         };
         if fns[pos].needs_async {
@@ -814,7 +842,15 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         let Some(ti) = file_of.get(target).copied() else {
             continue;
         };
-        let Some(&fi) = exports[ti].get(exported).and_then(|pos| index.get(&(ti, *pos))) else {
+        let Some(fi) = resolve_export(
+            ti,
+            exported,
+            &exports,
+            &reexports,
+            &star_reexports,
+            &file_of,
+            &index,
+        ) else {
             continue;
         };
         if fns[fi].needs_async {
@@ -1123,6 +1159,184 @@ fn collect_ns_destructuring(
     }
 }
 
+/// `export { a as b } from "./m"` and `export * from "./m"` re-exports: their names resolve to the
+/// original module's function, so a host-call chain crossing a barrel file still gets `async`/`await`.
+fn collect_reexports(
+    program: &Program<'_>,
+    path: &Path,
+    named: &mut HashMap<String, (PathBuf, String)>,
+    stars: &mut Vec<PathBuf>,
+) {
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
+                if let Some(target) = imports::resolve(path, &source_of(&d.source)) {
+                    for s in &d.specifiers {
+                        if !s.export_kind.is_type() {
+                            named.insert(
+                                module_name(&s.exported),
+                                (target.clone(), module_name(&s.local)),
+                            );
+                        }
+                    }
+                }
+            }
+            Statement::ExportAllDeclaration(d)
+                if !d.export_kind.is_type() && d.exported.is_none() =>
+            {
+                if let Some(target) = imports::resolve(path, &source_of(&d.source)) {
+                    stars.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolve an exported name through arbitrarily many barrel files to its defining function index.
+fn resolve_export(
+    file: usize,
+    name: &str,
+    exports: &[HashMap<String, u32>],
+    reexports: &[HashMap<String, (PathBuf, String)>],
+    star_reexports: &[Vec<PathBuf>],
+    file_of: &HashMap<PathBuf, usize>,
+    index: &HashMap<(usize, u32), usize>,
+) -> Option<usize> {
+    fn walk(
+        file: usize,
+        name: &str,
+        seen: &mut HashSet<(usize, String)>,
+        exports: &[HashMap<String, u32>],
+        reexports: &[HashMap<String, (PathBuf, String)>],
+        star_reexports: &[Vec<PathBuf>],
+        file_of: &HashMap<PathBuf, usize>,
+        index: &HashMap<(usize, u32), usize>,
+    ) -> Option<usize> {
+        if !seen.insert((file, name.to_string())) {
+            return None; // cyclic re-export: fail closed instead of looping
+        }
+        if let Some(fi) = exports[file].get(name).and_then(|pos| index.get(&(file, *pos))) {
+            return Some(*fi);
+        }
+        if let Some((target, original)) = reexports[file].get(name) {
+            let ti = *file_of.get(target)?;
+            if let Some(fi) = walk(
+                ti,
+                original,
+                seen,
+                exports,
+                reexports,
+                star_reexports,
+                file_of,
+                index,
+            ) {
+                return Some(fi);
+            }
+        }
+        for target in &star_reexports[file] {
+            if let Some(&ti) = file_of.get(target) {
+                if let Some(fi) = walk(
+                    ti,
+                    name,
+                    seen,
+                    exports,
+                    reexports,
+                    star_reexports,
+                    file_of,
+                    index,
+                ) {
+                    return Some(fi);
+                }
+            }
+        }
+        None
+    }
+    walk(
+        file,
+        name,
+        &mut HashSet::new(),
+        exports,
+        reexports,
+        star_reexports,
+        file_of,
+        index,
+    )
+}
+
+/// Whether any export reachable through a module (including re-exports) becomes async.
+fn any_export_needs_async(
+    file: usize,
+    fns: &[FnInfo],
+    exports: &[HashMap<String, u32>],
+    reexports: &[HashMap<String, (PathBuf, String)>],
+    star_reexports: &[Vec<PathBuf>],
+    file_of: &HashMap<PathBuf, usize>,
+    index: &HashMap<(usize, u32), usize>,
+) -> bool {
+    fn walk(
+        file: usize,
+        seen: &mut HashSet<usize>,
+        fns: &[FnInfo],
+        exports: &[HashMap<String, u32>],
+        reexports: &[HashMap<String, (PathBuf, String)>],
+        star_reexports: &[Vec<PathBuf>],
+        file_of: &HashMap<PathBuf, usize>,
+        index: &HashMap<(usize, u32), usize>,
+    ) -> bool {
+        if !seen.insert(file) {
+            return false;
+        }
+        if exports[file].values().any(|pos| {
+            index
+                .get(&(file, *pos))
+                .is_some_and(|&fi| fns[fi].needs_async)
+        }) {
+            return true;
+        }
+        for (target, _) in reexports[file].values() {
+            if let Some(&ti) = file_of.get(target) {
+                if walk(
+                    ti,
+                    seen,
+                    fns,
+                    exports,
+                    reexports,
+                    star_reexports,
+                    file_of,
+                    index,
+                ) {
+                    return true;
+                }
+            }
+        }
+        star_reexports[file].iter().any(|target| {
+            file_of.get(target).is_some_and(|&ti| {
+                walk(
+                    ti,
+                    seen,
+                    fns,
+                    exports,
+                    reexports,
+                    star_reexports,
+                    file_of,
+                    index,
+                )
+            })
+        })
+    }
+    walk(
+        file,
+        &mut HashSet::new(),
+        fns,
+        exports,
+        reexports,
+        star_reexports,
+        file_of,
+        index,
+    )
+}
+
 /// Where the return type itself starts and ends (the colon of `: T` is skipped)
 fn type_span(src: &str, ann: Option<&TSTypeAnnotation<'_>>) -> Option<(u32, u32)> {
     let a = ann?;
@@ -1188,6 +1402,8 @@ fn resolve_target(
     exports: &[HashMap<String, u32>],
     imported: &[HashMap<String, (PathBuf, String)>],
     defaults: &[HashMap<String, PathBuf>],
+    reexports: &[HashMap<String, (PathBuf, String)>],
+    star_reexports: &[Vec<PathBuf>],
     file_of: &HashMap<PathBuf, usize>,
     index: &HashMap<(usize, u32), usize>,
 ) -> Option<usize> {
@@ -1196,13 +1412,27 @@ fn resolve_target(
     }
     if let Some((target, imported_name)) = imported[file].get(name) {
         let ti = *file_of.get(target)?;
-        let pos = exports[ti].get(imported_name)?;
-        return index.get(&(ti, *pos)).copied();
+        return resolve_export(
+            ti,
+            imported_name,
+            exports,
+            reexports,
+            star_reexports,
+            file_of,
+            index,
+        );
     }
     let target = defaults[file].get(name)?;
     let ti = *file_of.get(target)?;
-    let pos = exports[ti].get("default")?;
-    index.get(&(ti, *pos)).copied()
+    resolve_export(
+        ti,
+        "default",
+        exports,
+        reexports,
+        star_reexports,
+        file_of,
+        index,
+    )
 }
 
 #[cfg(test)]
@@ -1728,6 +1958,55 @@ mod tests {
         let p = one(&d, "a.ts", src);
         assert!(p.sources[0].contains("await hostTag`${k}`"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("Promise<string>"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reexport_barrels_propagate_async_to_callers() {
+        let d = tmp("reexports");
+        let a = d.join("a.ts");
+        let b = d.join("b.ts");
+        let c = d.join("c.ts");
+        let e = d.join("e.ts");
+        let f = d.join("f.ts");
+        let sa = "export function read(k: string): string { return hostGet(k); }\n";
+        let sb = "export * from \"./a\";\n";
+        let sc = "import { read } from \"./b\";\nexport function top(k: string): string { return read(k); }\n";
+        let se = "export { read as textRead } from \"./a\";\n";
+        let sf = "import { textRead } from \"./e\";\nexport function top2(k: string): string { return textRead(k); }\n";
+        for (p, s) in [(&a, sa), (&b, sb), (&c, sc), (&e, se), (&f, sf)] {
+            std::fs::write(p, s).unwrap();
+        }
+        let paths = [&a, &b, &c, &e, &f]
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap())
+            .collect::<Vec<_>>();
+        let p = plan(
+            &paths,
+            &[sa.to_string(), sb.to_string(), sc.to_string(), se.to_string(), sf.to_string()],
+        )
+        .expect("plan");
+        assert!(p.sources[2].contains("async function top"), "{}", p.sources[2]);
+        assert!(p.sources[2].contains("await read(k)"), "{}", p.sources[2]);
+        assert!(p.sources[4].contains("async function top2"), "{}", p.sources[4]);
+        assert!(p.sources[4].contains("await textRead(k)"), "{}", p.sources[4]);
+        assert!(p.awakened.contains(&(2, "top".to_string())));
+        assert!(p.awakened.contains(&(4, "top2".to_string())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cyclic_reexports_fail_closed_without_hanging() {
+        let d = tmp("reexportcycle");
+        let a = d.join("a.ts");
+        let b = d.join("b.ts");
+        let sa = "export * from \"./b\";\nexport function read(k: string): string { return hostGet(k); }\n";
+        let sb = "export * from \"./a\";\n";
+        std::fs::write(&a, sa).unwrap();
+        std::fs::write(&b, sb).unwrap();
+        let paths = vec![std::fs::canonicalize(&a).unwrap(), std::fs::canonicalize(&b).unwrap()];
+        let p = plan(&paths, &[sa.to_string(), sb.to_string()]).expect("plan");
+        assert!(p.sources[0].contains("async function read"), "{}", p.sources[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

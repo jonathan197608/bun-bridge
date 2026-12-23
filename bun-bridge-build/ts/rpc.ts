@@ -95,6 +95,8 @@ export class RpcEndpoint {
   private nextId: number;
   private queue: Uint8Array[] = [];
   private draining = false;
+  /** Resolves when the current drain finishes, so shutdown can flush frames before process exit. */
+  private drainTask: Promise<void> | null = null;
   private closed = false;
   private inflight = 0;
   /** Requests sent but not yet answered: each in-flight request reserves one response slot */
@@ -408,9 +410,13 @@ export class RpcEndpoint {
         v = decUtf8Strict.decode(view);
       } else if (r.rkind === RT.J) {
         v = JSON.parse(decUtf8Strict.decode(view));
-      } else {
+      } else if (r.rkind === RT.B) {
         // Copy before ACK: the caller keeps this buffer after the peer can reuse the slot.
         v = Buffer.from(view);
+      } else {
+        this.releaseResSlot(r);
+        p.rej(new RpcError(`unknown rkind ${r.rkind}`));
+        return;
       }
     } catch (e: any) {
       // Match Rust's decode_res: invalid UTF-8 or bad JSON is an error, never U+FFFD or a string.
@@ -589,7 +595,7 @@ export class RpcEndpoint {
         if (i >= 0) this.slotWaiters.splice(i, 1);
         resolve(ok);
       };
-      const timer = setTimeout(() => finish(false), Math.max(0, ms));
+      const timer = setTimeout(() => finish(false), Math.max(0, Math.min(ms, MAX_TIMEOUT_MS)));
       this.slotWaiters.push(finish);
       if (check()) finish(true);
     });
@@ -622,7 +628,7 @@ export class RpcEndpoint {
     if (need > this.quota()) {
       return null; // impossible to satisfy: fail now instead of waiting out slotWaitMs
     }
-    const deadline = Date.now() + (this.opts.slotWaitMs ?? 30_000);
+    const deadline = Date.now() + Math.max(0, Math.min(this.opts.slotWaitMs ?? 30_000, MAX_TIMEOUT_MS));
     for (;;) {
       if (this.closed) return null;
       this.flushFrees(); // return owed slots first, or the two sides wait on each other
@@ -677,6 +683,10 @@ export class RpcEndpoint {
         types[i] = AT.Y;
         blobs.push(v.bytes);
       } else if (typeof v === "number") {
+        // JSON (and Rust's decoder) has no NaN/Infinity; fail fast before reserving any slot.
+        if (!Number.isFinite(v)) {
+          throw new RpcError(`bad params: arg ${i}: non-finite number ${v}`);
+        }
         types[i] = AT.N;
         dv.setFloat64(8 * i, v, true);
       } else if (typeof v === "boolean") {
@@ -770,32 +780,47 @@ export class RpcEndpoint {
   }
 
   /** Single writer + batching: coalesce queued frames into one write to cut syscalls */
-  private async drain() {
-    if (this.draining) return;
+  private drain(): Promise<void> {
+    if (this.draining) return this.drainTask ?? Promise.resolve();
     this.draining = true;
-    try {
-      // Frames queued before close() (notably a decode-failure ACK flushed right before close)
-      // must still go out; otherwise an already-running drain would drop them.
-      while (this.queue.length) {
-        const batch = this.queue;
-        this.queue = [];
-        let total = 0;
-        for (const b of batch) total += b.length;
-        const out = new Uint8Array(total);
-        let o = 0;
-        for (const b of batch) {
-          out.set(b, o);
-          o += b.length;
+    let done!: () => void;
+    const task = new Promise<void>((res) => { done = res; });
+    this.drainTask = task;
+    void (async () => {
+      try {
+        // Frames queued before close() (notably a decode-failure ACK flushed right before close)
+        // must still go out; otherwise an already-running drain would drop them.
+        while (this.queue.length) {
+          const batch = this.queue;
+          this.queue = [];
+          let total = 0;
+          for (const b of batch) total += b.length;
+          const out = new Uint8Array(total);
+          let o = 0;
+          for (const b of batch) {
+            out.set(b, o);
+            o += b.length;
+          }
+          const w = this.sink.write(out);
+          if (isThenable(w)) await w; // Bun's FileSink returns a Promise
+          const f = this.sink.flush?.();
+          if (isThenable(f)) await f;
         }
-        const w = this.sink.write(out);
-        if (isThenable(w)) await w; // Bun's FileSink returns a Promise
-        const f = this.sink.flush?.();
-        if (isThenable(f)) await f;
+      } catch (e) {
+        this.close(new RpcError(`write failed: ${(e as Error).message}`));
+      } finally {
+        this.draining = false;
+        this.drainTask = null;
+        done();
       }
-    } catch (e) {
-      this.close(new RpcError(`write failed: ${(e as Error).message}`));
-    } finally {
-      this.draining = false;
+    })();
+    return task;
+  }
+
+  /** Wait until every queued frame (including ACKs emitted during shutdown) has reached the sink. */
+  async flush(): Promise<void> {
+    while (this.draining && this.drainTask) {
+      await this.drainTask;
     }
   }
 

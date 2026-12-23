@@ -331,7 +331,11 @@ fn jsdoc_before(src: &str, pos: usize) -> JsDoc {
     let Some(start) = src[..i].rfind("/**") else {
         return JsDoc::default();
     };
-    let body = &src[start + 3..i - 2];
+    // `/**/` is a valid empty block comment whose opening `/**` overlaps its closing `*/`;
+    // `start + 3 > i - 2` in that case, so never slice an inverted byte range.
+    let Some(body) = src.get(start + 3..i - 2) else {
+        return JsDoc::default();
+    };
     // A `*/` inside means the nearest block is a different comment, so there is no doc for this export
     if body.contains("*/") {
         return JsDoc::default();
@@ -978,6 +982,16 @@ export function real(a: number): number { return a / 2 / 3; }
 
         let e = scan_source("export function c(): string[] { return []; }\n", "t.ts").unwrap_err();
         assert!(e.msg.contains("unsupported return type"), "{e}");
+    }
+
+    #[test]
+    fn empty_block_comment_before_export_does_not_panic() {
+        // `/**/` is legal JS: its `/**` overlaps the closing `*/`, so jsdoc_before must not slice an inverted range.
+        let src = "/**/ export function f(a: number): number { return a; }\n";
+        let got = scan_source(src, "t.ts").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "f");
+        assert_eq!(got[0].params, "n");
     }
 
     #[test]

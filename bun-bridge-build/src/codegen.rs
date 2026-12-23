@@ -106,6 +106,7 @@ pub fn emit_entry(
          (globalThis as any).__bunBridge = ep;\n\
          ep.start(); // send HI; union numbering settles once the parent HI arrives\n\
          await ep.run(Bun.stdin.stream());\n\
+         await ep.flush(); // never truncate queued ACKs/responses with process.exit\n\
          log(\"read loop ended\");\n\
          process.exit(0);\n",
     );
