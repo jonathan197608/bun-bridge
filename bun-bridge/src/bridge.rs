@@ -40,7 +40,8 @@ impl Default for BridgeConfig {
             shm_slot: env_usize("RPC_SHM_SLOT", 128 << 20),
             shm_count: env_usize("RPC_SHM_COUNT", 12),
             shm_path: std::env::var_os("RPC_SHM").map(PathBuf::from),
-            timeout: Duration::from_millis(env_usize("BUN_BRIDGE_TIMEOUT_MS", 20_000) as u64),
+            // Cap at ~49.7 days so Instant + timeout cannot overflow on absurd env values.
+            timeout: Duration::from_millis(env_timeout_ms()),
             args: Vec::new(),
             inherit_stderr: true,
         }
@@ -69,6 +70,14 @@ impl BridgeConfig {
 
 fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+fn env_timeout_ms() -> u64 {
+    std::env::var("BUN_BRIDGE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(20_000)
+        .min(u32::MAX as u64)
 }
 
 /// Default child path: the `BUN_BRIDGE_CHILD` env var, else `rpc-child` next to the main binary (deployed layout)

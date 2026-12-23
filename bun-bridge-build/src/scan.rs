@@ -640,14 +640,51 @@ fn regex_end(b: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Blank out comments, strings, template literals and regex literals (keeping length and newlines)
+/// Blank out comments, strings, template literals and regex literals (keeping length and newlines).
+/// Template interpolations (`${...}`) are scanned as code, so nested backticks cannot end the outer
+/// literal early and leak string content into the export scanner.
 pub(crate) fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = vec![b' '; b.len()];
     let mut i = 0usize;
     let mut last = b';'; // statement boundary: a leading `/` can start a regex
     let mut last2 = b' ';
+    let mut brace_depth = 0usize;
+    // Brace depth before each active `${`; returning to that depth resumes template text.
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut in_template = false;
     while i < b.len() {
+        if in_template {
+            match b[i] {
+                b'\\' => {
+                    if i + 1 < b.len() && b[i + 1] == b'\n' {
+                        out[i + 1] = b'\n';
+                    }
+                    i = (i + 2).min(b.len());
+                }
+                b'`' => {
+                    out[i] = b'`';
+                    in_template = false;
+                    last2 = last;
+                    last = b'`';
+                    i += 1;
+                }
+                b'$' if b.get(i + 1) == Some(&b'{') => {
+                    template_braces.push(brace_depth);
+                    brace_depth += 1;
+                    in_template = false;
+                    last2 = last;
+                    last = b'{';
+                    i += 2;
+                }
+                b'\n' => {
+                    out[i] = b'\n';
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
         match b[i] {
             b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
                 while i < b.len() && b[i] != b'\n' {
@@ -681,7 +718,7 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
                 last = b'/';
                 i += 1;
             }
-            q @ (b'"' | b'\'' | b'`') => {
+            q @ (b'"' | b'\'') => {
                 out[i] = q;
                 i += 1;
                 while i < b.len() {
@@ -704,6 +741,31 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
                 }
                 last2 = last;
                 last = q;
+            }
+            b'`' => {
+                out[i] = b'`';
+                in_template = true;
+                last2 = last;
+                last = b'`';
+                i += 1;
+            }
+            b'{' => {
+                out[i] = b'{';
+                brace_depth += 1;
+                last2 = last;
+                last = b'{';
+                i += 1;
+            }
+            b'}' => {
+                out[i] = b'}';
+                brace_depth = brace_depth.saturating_sub(1);
+                if template_braces.last() == Some(&brace_depth) {
+                    template_braces.pop();
+                    in_template = true;
+                }
+                last2 = last;
+                last = b'}';
+                i += 1;
             }
             c => {
                 out[i] = c;
@@ -916,5 +978,22 @@ export function real(a: number): number { return a / 2 / 3; }
 
         let e = scan_source("export function c(): string[] { return []; }\n", "t.ts").unwrap_err();
         assert!(e.msg.contains("unsupported return type"), "{e}");
+    }
+
+    #[test]
+    fn nested_template_interpolation_does_not_leak_string_content() {
+        let src = r#"
+const t = `${`export function ghost(a: number)`}`;
+const u = `x ${foo("export function phantom(a: number)", { k: "y" })} z`;
+export function real(a: number): number { return a; }
+"#;
+        let got = scan_source(src, "t.ts").unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].name, "real");
+        let clean = strip_comments_and_strings(src);
+        assert_eq!(clean.len(), src.len());
+        assert!(!clean.contains("export function ghost"), "{clean}");
+        assert!(!clean.contains("export function phantom"), "{clean}");
+        assert!(clean.contains("export function real"), "{clean}");
     }
 }

@@ -287,6 +287,15 @@ pub struct Peer {
     hi_sent: AtomicBool,
 }
 
+/// Millisecond env setting, saturated so `Instant + timeout` cannot overflow.
+fn env_ms(k: &str, default: u64) -> u64 {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+        .min(u32::MAX as u64)
+}
+
 impl Peer {
     pub fn new(
         name: &'static str,
@@ -309,21 +318,11 @@ impl Peer {
             idx: Mutex::new(HashMap::new()),
             ready,
             ready_rx,
-            default_timeout_ms: std::sync::atomic::AtomicU64::new(
-                std::env::var("BUN_BRIDGE_TIMEOUT_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(20_000),
-            ),
+            default_timeout_ms: std::sync::atomic::AtomicU64::new(env_ms("BUN_BRIDGE_TIMEOUT_MS", 20_000)),
             handle: tokio::runtime::Handle::current(),
             frees: frees_q,
             slot_notify: tokio::sync::Notify::new(),
-            slot_wait: Duration::from_millis(
-                std::env::var("RPC_SHM_WAIT_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(30_000),
-            ),
+            slot_wait: Duration::from_millis(env_ms("RPC_SHM_WAIT_MS", 30_000)),
             shm,
             silent: std::sync::atomic::AtomicBool::new(false),
             hi_sent: AtomicBool::new(false),
@@ -384,8 +383,10 @@ impl Peer {
     /// Union method table after negotiation (index equals mi)
     /// Default timeout in milliseconds; used by `call`, `notify` and the handshake.
     pub fn set_default_timeout(&self, d: Duration) {
+        // Saturate instead of truncating u128 -> u64, and cap so `Instant + timeout` cannot overflow.
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).min(u32::MAX as u64);
         self.default_timeout_ms
-            .store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn default_timeout(&self) -> Duration {
@@ -606,24 +607,10 @@ impl Peer {
             let ok = shm.free_count() >= need
                 && quota.saturating_sub(shm.held_count(Some(is_req))) >= need;
             if ok {
-                let mut descs = Vec::with_capacity(need);
-                for b in blobs {
-                    match shm.alloc_cls(b.len(), is_req) {
-                        Some(slot) => {
-                            shm.put(slot, b);
-                            descs.push((slot, b.len() as u32));
-                        }
-                        None => break,
-                    }
-                }
-                if descs.len() == need {
+                if let Some(descs) = shm.alloc_batch(blobs, is_req, quota) {
                     return Some(descs);
                 }
-                // Not enough slots for the whole blob set: release our local reservations (the
-                // peer never saw them, so `self.frees` / ACK is not appropriate) and wait again.
-                for (slot, _) in &descs {
-                    shm.release_tagged(*slot, "alloc_slots.partial");
-                }
+                // Another sender took the slots first; retry on the next wakeup.
                 continue;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -699,10 +686,11 @@ impl Peer {
         timeout: Duration,
         label: &str,
     ) -> Result<Out, RpcErr> {
-        // ids: parent odd (1,3,5...), child even (2,4,6...)
-        let id = self.next_id.fetch_add(2, Ordering::Relaxed);
+        // ids: parent odd (1,3,5...), child even (2,4,6...); wrap in u32 so the pending key
+        // always matches the truncated u32 `id` carried by the wire frame.
+        let id = (self.next_id.fetch_add(2, Ordering::Relaxed) as u32) as u64;
         let (otx, orx) = oneshot::channel();
-        self.pending().insert(id as u64, otx);
+        self.pending().insert(id, otx);
         if let Err(e) = self
             .send_call(wire::KIND_REQ, mi, id as u32, &params, blobs)
             .await
@@ -924,8 +912,11 @@ impl Peer {
                     // Otherwise `as_i64()` sees 3.0 as a float and rejects it with bad params.
                     let bits = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
                     let f = f64::from_bits(bits);
-                    let n = if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15
-                    {
+                    // JSON has no NaN/Infinity; serde_json would silently turn them into null.
+                    if !f.is_finite() {
+                        return Err(RpcErr::msg(format!("arg {i}: non-finite number {f}")));
+                    }
+                    let n = if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 {
                         json!(f as i64)
                     } else {
                         json!(f)
@@ -1060,5 +1051,19 @@ impl Peer {
     /// The critical section only touches maps and never awaits while holding the lock
     fn pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Out, RpcErr>>>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_timeout_saturates_without_u128_truncation() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        peer.set_default_timeout(Duration::MAX);
+        assert_eq!(peer.default_timeout().as_millis(), u32::MAX as u128);
+        peer.set_default_timeout(Duration::from_millis(1234));
+        assert_eq!(peer.default_timeout(), Duration::from_millis(1234));
     }
 }

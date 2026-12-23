@@ -388,3 +388,74 @@ fn reusing_live_shm_arena_is_refused() {
     // After the creator exits, a stale file with its pid may be reused after a crash.
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn call_id_wraps_in_u32_and_stays_matched() {
+    let (peer, mut rx) = Peer::new("rust-parent", 16, None, 0xffff_fffe);
+    peer.dispatch(hi_with_m()[4..].to_vec());
+    for (call_no, expected_id) in [(1, 0xffff_fffeu32), (2, 0)] {
+        let call = tokio::spawn({
+            let p = peer.clone();
+            async move { p.call_mi(0, json!([]), Duration::from_secs(2)).await }
+        });
+        let req = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = u32::from_le_bytes(req[8..12].try_into().unwrap());
+        assert_eq!(id, expected_id, "call {call_no} id must wrap in u32");
+        let res = wire::build_res(id, wire::RT_NONE, 0, 0, b"");
+        peer.dispatch(res[4..].to_vec());
+        assert!(call.await.unwrap().is_ok(), "call {call_no} must match its pending entry");
+    }
+    assert_eq!(peer.pending_len(), 0);
+}
+
+#[tokio::test]
+async fn non_finite_number_arg_fails_closed() {
+    let (peer, mut rx) = Peer::new("server", 16, None, 2);
+    peer.register("m", "n", "j", dummy_handler()).unwrap();
+    peer.dispatch(wire::build_hi(&[]).unwrap()[4..].to_vec());
+    for nan in [f64::NAN.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()] {
+        let mut vals = vec![0u8; 8];
+        vals.copy_from_slice(&nan.to_le_bytes());
+        let req = wire::build_call(wire::KIND_REQ, 0, 1, &[wire::AT_N], &vals).unwrap();
+        peer.dispatch(req[4..].to_vec());
+        let res = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let r = wire::parse_res(&res[4..]).unwrap();
+        assert_eq!(r.rkind, wire::RT_ERR, "non-finite f64 must fail, not become JSON null");
+        assert!(String::from_utf8_lossy(r.msg).contains("bad payload"));
+    }
+}
+
+#[test]
+fn alloc_batch_enforces_quota_under_concurrency() {
+    let path = "/tmp/bb-regress-batch.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 64, 8).unwrap());
+    let quota = 3;
+    let b = vec![1u8; 4];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let shm = shm.clone();
+            let b = b.clone();
+            handles.push(scope.spawn(move || shm.alloc_batch(&[b], true, quota)));
+        }
+        let mut ok = 0;
+        for h in handles {
+            if h.join().unwrap().is_some() {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, quota, "concurrent alloc_batch must never exceed the per-class quota");
+    });
+    assert_eq!(shm.held_count(Some(true)), quota);
+    let resp = shm.alloc_batch(&[b], false, quota).unwrap();
+    assert_eq!(resp.len(), 1, "response class has its own quota");
+    drop(shm);
+    let _ = std::fs::remove_file(path);
+}

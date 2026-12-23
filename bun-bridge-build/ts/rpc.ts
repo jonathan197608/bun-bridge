@@ -79,7 +79,13 @@ export interface RpcOptions {
 export class RpcEndpoint {
   private pending = new Map<
     number,
-    { res: (v: any) => void; rej: (e: any) => void; timer: any; method: string }
+    {
+      res: (v: any) => void;
+      rej: (e: any) => void;
+      timer: any;
+      method: string;
+      settle: (fn: () => void) => void;
+    }
   >();
   private nextId: number;
   private queue: Uint8Array[] = [];
@@ -112,7 +118,7 @@ export class RpcEndpoint {
     private opts: RpcOptions = {},
   ) {
     this.shm = opts.shm ?? null;
-    this.nextId = opts.idStart ?? 1;
+    this.nextId = (opts.idStart ?? 1) >>> 0;
   }
 
   // ---------------- method table: registration + startup negotiation ----------------
@@ -226,6 +232,10 @@ export class RpcEndpoint {
       this.onResponse(h.id, r);
       return;
     }
+    if (h.kind !== KIND.REQ && h.kind !== KIND.NOTI) {
+      this.close(new RpcError(`bad frame kind ${h.kind}`));
+      return;
+    }
     // REQ / NOTI
     const n = h.nargs;
     const valsOff = HEAD;
@@ -324,7 +334,7 @@ export class RpcEndpoint {
     }
     this.pending.delete(id);
     clearTimeout(p.timer);
-    this.outInflight--;
+    p.settle(() => {});
     if (r.rkind === RT.ERR) {
       p.rej(new RpcError(r.msg || "error"));
       this.releaseResSlot(r);
@@ -355,7 +365,8 @@ export class RpcEndpoint {
         return;
       }
     } else {
-      v = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+      // Copy before ACK: the caller keeps this buffer after the peer can reuse the slot.
+      v = Buffer.from(view);
     }
     this.releaseResSlot(r);
     p.res(v);
@@ -437,8 +448,9 @@ export class RpcEndpoint {
         );
       }
     }
+    // The wire id is u32; wrap here so pending keys always match the id encoded in the frame.
     const id = this.nextId;
-    this.nextId += 2;
+    this.nextId = (this.nextId + 2) >>> 0;
     return new Promise<T>((res, rej) => {
       const ms = timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000;
       this.outInflight++;
@@ -450,12 +462,14 @@ export class RpcEndpoint {
         fn();
       };
       const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
         settle(() => rej(new RpcError(`timeout after ${ms}ms: ${tag}`)));
       }, ms);
       (timer as any).unref?.();
-      this.pending.set(id, { res: res as any, rej, timer, method: tag });
+      this.pending.set(id, { res: res as any, rej, timer, method: tag, settle });
       void this.emit({ i: id, mi, p: params }).catch((e) => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
         clearTimeout(timer);
         settle(() => rej(e));
@@ -730,9 +744,11 @@ export class RpcEndpoint {
     this.closed = true;
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
-      p.rej(err);
+      p.settle(() => p.rej(err));
     }
     this.pending.clear();
+    // Wake slot waiters immediately instead of leaving them until slotWaitMs expires.
+    for (const w of this.slotWaiters.splice(0)) w(false);
   }
 
   get stats() {

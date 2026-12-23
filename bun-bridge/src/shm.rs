@@ -35,6 +35,8 @@ pub struct Shm {
     held: Mutex<std::collections::HashMap<u32, bool>>,
     /// Idempotency ledger: slots already in the free list (double frees do not count twice)
     free_set: Mutex<std::collections::HashSet<u32>>,
+    /// Serializes multi-slot allocations so a per-class quota check cannot race with another sender
+    alloc_lock: Mutex<()>,
 }
 
 // Safety: alloc_write touches only the region at own_off, view reads only the region at peer_off;
@@ -234,6 +236,7 @@ impl Shm {
             free: Mutex::new((0..slot_count as u32).collect()),
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
+            alloc_lock: Mutex::new(()),
         })
     }
 
@@ -304,6 +307,7 @@ impl Shm {
             free: Mutex::new((0..slot_count as u32).collect()),
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
+            alloc_lock: Mutex::new(()),
         })
     }
 
@@ -315,6 +319,11 @@ impl Shm {
 
     /// cls=true counts as request, false as response (separate quotas)
     pub fn alloc_cls(&self, len: usize, cls: bool) -> Option<u32> {
+        let _guard = self.alloc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.alloc_cls_inner(len, cls)
+    }
+
+    fn alloc_cls_inner(&self, len: usize, cls: bool) -> Option<u32> {
         if len > self.slot_size {
             return None;
         }
@@ -322,6 +331,32 @@ impl Shm {
         self.free_set.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
         self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, cls);
         Some(slot)
+    }
+
+    /// Reserve every slot of a single frame atomically under `quota` for this class.
+    /// Concurrent senders must not collectively exceed the per-class quota and starve responses.
+    pub fn alloc_batch(
+        &self,
+        blobs: &[Vec<u8>],
+        cls: bool,
+        quota: usize,
+    ) -> Option<Vec<(u32, u32)>> {
+        let _guard = self.alloc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if blobs.len() > quota.saturating_sub(self.held_count(Some(cls))) {
+            return None;
+        }
+        let mut descs = Vec::with_capacity(blobs.len());
+        for b in blobs {
+            let Some(slot) = self.alloc_cls_inner(b.len(), cls) else {
+                for (s, _) in &descs {
+                    self.release_tagged(*s, "alloc_batch.partial");
+                }
+                return None;
+            };
+            self.put(slot, b);
+            descs.push((slot, b.len() as u32));
+        }
+        Some(descs)
     }
 
     /// Slots held by this side (cls: Some(true)=requests, Some(false)=responses, None=all)
