@@ -475,6 +475,11 @@ impl Peer {
     // ---------------- send ----------------
     /// Send a regular frame (length prefix already included)
     async fn send_frame(&self, frame: Vec<u8>) -> bool {
+        // The reader is gone after shutdown, so anything pushed into `tx` would never be read and
+        // any slots reserved for this frame would leak. Fail before enqueueing; callers reclaim slots.
+        if *self.ready_rx.borrow() == 2 {
+            return false;
+        }
         self.tx.send(frame).await.is_ok()
     }
 
@@ -617,6 +622,9 @@ impl Peer {
         }
         let deadline = tokio::time::Instant::now() + self.slot_wait;
         loop {
+            if *self.ready_rx.borrow() == 2 {
+                return None;
+            }
             let ok = shm.free_count() >= need
                 && quota.saturating_sub(shm.held_count(Some(is_req))) >= need;
             if ok {
@@ -630,15 +638,24 @@ impl Peer {
             if left.is_zero() {
                 return None;
             }
-            // Register the waiter before re-checking the condition, otherwise the wakeup is lost
+            // Watch for shutdown alongside slot notifications: `notify_waiters()` alone can be
+            // missed if shutdown happens before `Notified` is first polled, while `watch::changed`
+            // fires for a state change that occurred after `rx` was cloned.
+            let mut rx = self.ready_rx.clone();
             let fut = self.slot_notify.notified();
             tokio::pin!(fut);
             let now_ok = shm.free_count() >= need
                 && quota.saturating_sub(shm.held_count(Some(is_req))) >= need;
-            if now_ok {
+            if now_ok || *rx.borrow() == 2 {
                 continue;
             }
-            if tokio::time::timeout_at(deadline, &mut fut).await.is_err() {
+            let wait = async {
+                tokio::select! {
+                    _ = &mut fut => {}
+                    _ = rx.changed() => {}
+                }
+            };
+            if tokio::time::timeout_at(deadline, wait).await.is_err() {
                 return None;
             }
         }
@@ -882,6 +899,9 @@ impl Peer {
                 deferred.push(u32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
             }
         }
+        // One slot must be ACKed once even if a frame references it in several arguments.
+        deferred.sort_unstable();
+        deferred.dedup();
         let mut strings: Vec<u32> = Vec::new();
         let res = self.decode_args_inner(body, types, &mut strings);
         match res {
@@ -1064,6 +1084,8 @@ impl Peer {
         // Unblock `wait_ready` / `call` immediately on EOF or protocol failure, including after HI
         // (otherwise a post-negotiation shutdown would still let new calls enter the send path).
         let _ = self.ready.send(2);
+        // Wake senders blocked on slot allocation so they fail immediately instead of waiting slot_wait.
+        self.slot_notify.notify_waiters();
         for (_, tx) in self.pending().drain() {
             let _ = tx.send(Err(err.clone()));
         }
@@ -1123,5 +1145,63 @@ mod tests {
             .unwrap();
         assert_eq!(frame[4], wire::KIND_REQ);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_slot_waiter() {
+        let path = "/tmp/bb-regress-shutdown-wait.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 1).unwrap());
+        let (peer, _rx) = Peer::new("test", 4, Some(shm.clone()), 1);
+        // Hold the only slot so alloc_slots would otherwise wait out the full 30s slot_wait.
+        let (slot, _) = shm.alloc_write(b"x").unwrap();
+        let p = peer.clone();
+        let waiter = tokio::spawn(async move { p.alloc_slots(&[b"y".to_vec()], true).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        peer.shutdown("test close");
+        let got = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.is_none(), "shutdown must abort slot wait immediately");
+        shm.release(slot);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn send_call_after_shutdown_reclaims_slots() {
+        let path = "/tmp/bb-regress-closed-send.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+        let (peer, mut rx) = Peer::new("test", 4, Some(shm.clone()), 1);
+        peer.shutdown("test close");
+        let r = peer
+            .send_call(wire::KIND_REQ, 0, 1, &json!(["x"]), Vec::new())
+            .await;
+        assert!(r.is_err(), "closed peer must not enqueue frames");
+        assert_eq!(shm.free_count(), 2, "reserved slots must be reclaimed locally");
+        assert!(rx.try_recv().is_err(), "no frame may reach the outgoing queue");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn decode_args_dedups_repeated_slots() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        let mut vals = vec![0u8; 16];
+        vals[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vals[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let frame = wire::build_call(
+            wire::KIND_REQ,
+            0,
+            1,
+            &[wire::AT_Y, wire::AT_Y],
+            &vals,
+        )
+        .unwrap();
+        let h = wire::parse_hdr(&frame[4..]).unwrap();
+        let mut deferred = Vec::new();
+        let v = peer.decode_args(&h, &frame[4..], &mut deferred).unwrap();
+        assert_eq!(v, json!([{"blob": [1, 0]}, {"blob": [1, 0]}]));
+        assert_eq!(deferred, vec![1], "one slot must be ACKed once");
     }
 }

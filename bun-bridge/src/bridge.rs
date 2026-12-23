@@ -219,11 +219,13 @@ impl Bridge {
             } else {
                 Stdio::null()
             });
-        // Only tell the child to join an arena that actually exists; otherwise it would
-        // treat its own `ShmArena.open` failure as the cause and hide the parent's real error.
+        // Only tell the child about an arena the parent actually created. If `Shm::create` failed,
+        // leaving RPC_SHM set would make the child create a second arena of its own (e.g. under a
+        // different cwd for a relative path), producing asymmetric shm state between the two sides.
         if shm.is_some() {
             cmd.env("RPC_SHM_JOIN", "1");
         } else {
+            cmd.env_remove("RPC_SHM");
             cmd.env_remove("RPC_SHM_JOIN");
         }
         #[cfg(target_os = "linux")]

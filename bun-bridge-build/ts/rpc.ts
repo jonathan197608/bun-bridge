@@ -37,7 +37,12 @@ export const raw = (b: Uint8Array) => new RawBytes(b);
 export const MAX_FRAME = 64 << 20;
 
 const enc2 = new TextEncoder();
-const dec2 = new TextDecoder();
+/** Strict UTF-8 decoder: Rust rejects invalid bytes instead of replacing them with U+FFFD */
+const decUtf8Strict = new TextDecoder("utf-8", { fatal: true });
+/** setTimeout overflows past 2^31-1 ms in Bun/Node and fires immediately */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const clampTimeout = (ms: number): number =>
+  Number.isFinite(ms) ? Math.max(0, Math.min(ms, MAX_TIMEOUT_MS)) : MAX_TIMEOUT_MS;
 
 export type Handler = (params: any, ctx: RpcEndpoint) => unknown | Promise<unknown>;
 export type Handlers = Record<string, Handler>;
@@ -100,6 +105,7 @@ export class RpcEndpoint {
   private table: string[] = [];
   private idx = new Map<string, number>();
   private ready = false;
+  private started = false;
   private readyWaiters: Array<(ok: boolean) => void> = [];
   private shm: ShmArena | null;
   /** Slots awaiting return: piggybacked in the f field of the next outgoing frame */
@@ -117,6 +123,10 @@ export class RpcEndpoint {
     private sink: Sink,
     private opts: RpcOptions = {},
   ) {
+    this.opts = {
+      ...opts,
+      defaultTimeoutMs: opts.defaultTimeoutMs === undefined ? undefined : clampTimeout(opts.defaultTimeoutMs),
+    };
     this.shm = opts.shm ?? null;
     this.nextId = (opts.idStart ?? 1) >>> 0;
   }
@@ -124,6 +134,9 @@ export class RpcEndpoint {
   // ---------------- method table: registration + startup negotiation ----------------
   /** Register a method. params/ret serve only startup signature checks; runtime encoding is self-describing */
   register(name: string, params: string, ret: string, fn: Handler) {
+    if (this.started) {
+      throw new RpcError(`cannot register \`${name}\` after HI; declare all methods before start()`);
+    }
     this.local.set(name, fn);
     this.sigs.set(name, { name, params, ret });
   }
@@ -140,6 +153,8 @@ export class RpcEndpoint {
 
   /** Send HI: once by the parent after spawn, once by the child before its read loop */
   start() {
+    if (this.started) throw new RpcError("HI already sent");
+    this.started = true;
     this.queue.push(encHi(this.localTable));
     void this.drain();
   }
@@ -153,8 +168,10 @@ export class RpcEndpoint {
   private awaitReady(timeoutMs: number): Promise<void> {
     if (this.ready) return Promise.resolve();
     if (this.closed) return Promise.reject(new RpcError("channel closed"));
+    const ms = clampTimeout(timeoutMs);
     return new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new RpcError(`handshake timeout after ${timeoutMs}ms`)), timeoutMs);
+      const timer = setTimeout(() => rej(new RpcError(`handshake timeout after ${ms}ms`)), ms);
+      (timer as any).unref?.(); // a pending waitReady() must not keep the child alive on EOF
       this.readyWaiters.push((ok) => {
         clearTimeout(timer);
         ok ? res() : rej(new RpcError("channel closed"));
@@ -269,6 +286,10 @@ export class RpcEndpoint {
       const t = types[i];
       if (t === AT.S || t === AT.Y) deferred.push(dv.getUint32(valsOff + 8 * i, true));
     }
+    // One slot must be ACKed once even if a frame references it in several arguments.
+    const uniqueDeferred = [...new Set(deferred)];
+    deferred.length = 0;
+    deferred.push(...uniqueDeferred);
     const fail = (msg: string) => {
       if (deferred.length) {
         // Flush synchronously before close(): kickFrees() defers via setTimeout(0), whose
@@ -289,7 +310,12 @@ export class RpcEndpoint {
             fail("bad string slot");
             return;
           }
-          p[i] = dec2.decode(view);
+          try {
+            p[i] = decUtf8Strict.decode(view);
+          } catch {
+            fail("s not utf-8");
+            return;
+          }
           immediate.push(slot);
           break;
         }
@@ -368,21 +394,23 @@ export class RpcEndpoint {
       return;
     }
     let v: any;
-    if (r.rkind === RT.S) {
-      v = dec2.decode(view);
-    } else if (r.rkind === RT.J) {
-      const text = dec2.decode(view);
-      try {
-        v = JSON.parse(text);
-      } catch (e: any) {
-        // Match Rust's decode_res: a bad JSON payload is an error, never silently a string.
-        this.releaseResSlot(r);
-        p.rej(new RpcError(`res not json: ${e?.message ?? e}`));
-        return;
+    try {
+      if (r.rkind === RT.S) {
+        v = decUtf8Strict.decode(view);
+      } else if (r.rkind === RT.J) {
+        v = JSON.parse(decUtf8Strict.decode(view));
+      } else {
+        // Copy before ACK: the caller keeps this buffer after the peer can reuse the slot.
+        v = Buffer.from(view);
       }
-    } else {
-      // Copy before ACK: the caller keeps this buffer after the peer can reuse the slot.
-      v = Buffer.from(view);
+    } catch (e: any) {
+      // Match Rust's decode_res: invalid UTF-8 or bad JSON is an error, never U+FFFD or a string.
+      const label = r.rkind === RT.S || (r.rkind === RT.J && !(e instanceof SyntaxError))
+        ? "res not utf-8"
+        : "res not json";
+      this.releaseResSlot(r);
+      p.rej(new RpcError(`${label}: ${e?.message ?? e}`));
+      return;
     }
     this.releaseResSlot(r);
     p.res(v);
@@ -468,8 +496,8 @@ export class RpcEndpoint {
     const id = this.nextId;
     this.nextId = (this.nextId + 2) >>> 0;
     return new Promise<T>((res, rej) => {
-      // setTimeout overflows past 2^31-1 ms in Bun/Node and fires immediately; clamp like Rust.
-      const ms = Math.min(timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000, 2_147_483_647);
+      // Clamp like Rust's cap_timeout (setTimeout overflows past 2^31-1 ms and fires immediately).
+      const ms = clampTimeout(timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000);
       this.outInflight++;
       let settled = false;
       const settle = (fn: () => void) => {
