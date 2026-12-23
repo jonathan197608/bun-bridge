@@ -120,28 +120,31 @@ export class ShmArena {
         );
       }
       console.error(`[shm] ${mb(avail)} available: slot count ${n} -> ${fit}`);
-      n = fit;
+      n = Math.min(fit, MAX_SLOTS);
     }
     count = n;
     const size = roundUp(HEADER_LEN + 2 * slotSize * count, 4096);
-    const buf = Buffer.alloc(size);
-    buf.write("RSHM", 0, "ascii");
-    buf.writeUInt32LE(1, 4);
-    buf.writeUInt32LE(slotSize, 8);
-    buf.writeUInt32LE(count, 12);
+    // Only the 64-byte header needs writing: openArena already ftruncate'd the file to `size`
+    // (sparse, matching Rust). Allocating/writing the full `size` here would double peak memory
+    // and fill tmpfs eagerly (3 GiB with the default 128 MiB x 12 settings).
+    const hdr = Buffer.alloc(HEADER_LEN);
+    hdr.write("RSHM", 0, "ascii");
+    hdr.writeUInt32LE(1, 4);
+    hdr.writeUInt32LE(slotSize, 8);
+    hdr.writeUInt32LE(count, 12);
     const aOff = HEADER_LEN;
     const aLen = slotSize * count;
     const bOff = aOff + aLen;
-    buf.writeUInt32LE(aOff, 16);
-    buf.writeUInt32LE(aLen, 20);
-    buf.writeUInt32LE(bOff, 24);
-    buf.writeUInt32LE(aLen, 28);
+    hdr.writeUInt32LE(aOff, 16);
+    hdr.writeUInt32LE(aLen, 20);
+    hdr.writeUInt32LE(bOff, 24);
+    hdr.writeUInt32LE(aLen, 28);
     // Written last: an existing arena with a live creator pid must never be reinitialized.
-    buf.writeUInt32LE(process.pid >>> 0, 32);
+    hdr.writeUInt32LE(process.pid >>> 0, 32);
     const { fd } = openArena(path, size);
     let map: Uint8Array;
     try {
-      fs.writeSync(fd, buf, 0, buf.length, 0);
+      fs.writeSync(fd, hdr, 0, hdr.length, 0);
       map = (Bun as any).mmap(fdAlias(fd), { shared: true }) as Uint8Array;
     } finally {
       fs.closeSync(fd);

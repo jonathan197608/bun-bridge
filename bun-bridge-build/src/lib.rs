@@ -233,6 +233,16 @@ impl Build {
         for p in &art.entries {
             println!("cargo:rerun-if-changed={}", p.display());
         }
+        // Imports outside the entry directory also affect awaitify and internal-export resolution
+        let canon: Vec<PathBuf> = art.entries.iter().map(|p| canon(p)).collect();
+        if let Ok(refs) = imports::referenced(&canon) {
+            let mut seen: std::collections::HashSet<PathBuf> = canon.into_iter().collect();
+            for (p, _) in refs {
+                if seen.insert(p.clone()) {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+        }
         println!("cargo:rerun-if-changed={}", art.entry_ts.display());
         println!("cargo:rerun-if-env-changed=BUN_BRIDGE_TARGET");
         println!("cargo:rerun-if-env-changed=BUN_BRIDGE_BUN");

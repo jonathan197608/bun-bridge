@@ -460,3 +460,54 @@ fn alloc_batch_enforces_quota_under_concurrency() {
     drop(shm);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn response_slot_zero_is_acked() {
+    let path = "/tmp/bb-regress-slot0.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 64, 4).unwrap());
+    // The peer holds all 4 slots (including slot 0) in its own region and responds with slot 0.
+    let peer_shm = Arc::new(Shm::open(path).unwrap());
+    let mut slot = u32::MAX;
+    for _ in 0..4 {
+        let (s, _) = peer_shm.alloc_write(b"data").unwrap();
+        slot = s;
+    }
+    assert_eq!(slot, 0, "last allocation must be slot 0");
+    assert_eq!(peer_shm.free_count(), 0);
+    let (peer, mut rx) = Peer::new("rust-parent", 8, Some(shm.clone()), 1);
+    let res = wire::build_res(1, wire::RT_B, slot, 4, b"");
+    peer.dispatch(res[4..].to_vec());
+
+    let ack = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ack[4], wire::KIND_ACK, "slot 0 must produce an ACK, not be treated as no-slot");
+    let slots = wire::parse_ack(&ack[4..]);
+    assert!(slots.contains(&0), "ACK must contain slot 0, got {slots:?}");
+    peer_shm.release(0);
+    assert_eq!(peer_shm.free_count(), 1, "peer must reclaim slot 0 after ACK");
+    drop(peer);
+    drop(shm);
+    drop(peer_shm);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn duplicate_hi_fails_closed() {
+    let (peer, _rx) = Peer::new("rust-parent", 8, None, 1);
+    let hi = wire::build_hi(&[wire::SigEntry {
+        name: "m".into(),
+        params: "".into(),
+        ret: "v".into(),
+    }])
+    .unwrap();
+    peer.dispatch(hi[4..].to_vec());
+    assert!(peer.wait_ready().await.is_ok());
+    peer.dispatch(hi[4..].to_vec());
+    assert!(
+        peer.wait_ready().await.unwrap_err().message.contains("channel closed"),
+        "a second HI must close the channel instead of re-mapping in-flight mi values"
+    );
+}

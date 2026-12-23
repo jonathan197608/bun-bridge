@@ -211,9 +211,24 @@ export class RpcEndpoint {
    * Request/notification: vals first (8*nargs), then types (nargs)
    */
   private onFrame(body: Uint8Array) {
+    if (body.byteLength < HEAD) {
+      this.close(new RpcError("short frame"));
+      return;
+    }
     const h = readHdr(body);
     if (h.kind === KIND.HI) {
-      this.onHi(readHi(body));
+      if (this.ready || this.closed) {
+        this.close(new RpcError("duplicate HI frame after negotiation"));
+        return;
+      }
+      let peer: SigEntry[];
+      try {
+        peer = readHi(body);
+      } catch (e: any) {
+        this.close(new RpcError(`bad hi frame: ${e?.message ?? e}`));
+        return;
+      }
+      this.onHi(peer);
       return;
     }
     if (h.kind === KIND.ACK) {
@@ -318,9 +333,10 @@ export class RpcEndpoint {
     this.onNotify({ mi: h.mi, p }, deferred);
   }
 
-  /** Response slots live in the peer region: ACK on every path (errors, RT_NONE, late responses). */
+  /** Response slots live in the peer region: ACK on every path (errors, RT_NONE, late responses).
+   *  Slots are 0-based, so slot 0 is valid for RT.S/RT.J/RT.B; RT.NONE/RT.ERR carry no slot only when it is 0. */
   private releaseResSlot(r: NonNullable<ReturnType<typeof readRes>>) {
-    if (r.slot) {
+    if (r.slot !== 0 || (r.rkind !== RT.NONE && r.rkind !== RT.ERR)) {
       this.frees.push(r.slot);
       this.kickFrees();
     }
@@ -452,7 +468,8 @@ export class RpcEndpoint {
     const id = this.nextId;
     this.nextId = (this.nextId + 2) >>> 0;
     return new Promise<T>((res, rej) => {
-      const ms = timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000;
+      // setTimeout overflows past 2^31-1 ms in Bun/Node and fires immediately; clamp like Rust.
+      const ms = Math.min(timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000, 2_147_483_647);
       this.outInflight++;
       let settled = false;
       const settle = (fn: () => void) => {
@@ -493,7 +510,7 @@ export class RpcEndpoint {
 
   /** Per-side per-class quota: requests and responses each <= count/2-1, so a side holds <= count-2 and 2 slots always remain */
   private quota(): number {
-    return Math.max(1, (this.shm!.count >> 1) - 1);
+    return Math.max(1, Math.floor((this.shm!.count - 2) / 2));
   }
 
   private canAlloc(cls: "req" | "resp", need: number): boolean {

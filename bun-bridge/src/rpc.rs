@@ -296,6 +296,17 @@ fn env_ms(k: &str, default: u64) -> u64 {
         .min(u32::MAX as u64)
 }
 
+/// Cap any timeout (env, config or caller-supplied) so tokio's `Instant + timeout` cannot overflow.
+fn cap_timeout(d: Duration) -> Duration {
+    d.min(Duration::from_millis(u32::MAX as u64))
+}
+
+/// Per-side, per-class slot quota: requests and responses each get at most `count/2 - 1`,
+/// leaving room for both classes even when one is saturated. `count <= 3` still allows one slot.
+fn class_quota(slot_count: usize) -> usize {
+    std::cmp::max(1, slot_count.saturating_sub(2) / 2)
+}
+
 impl Peer {
     pub fn new(
         name: &'static str,
@@ -384,7 +395,7 @@ impl Peer {
     /// Default timeout in milliseconds; used by `call`, `notify` and the handshake.
     pub fn set_default_timeout(&self, d: Duration) {
         // Saturate instead of truncating u128 -> u64, and cap so `Instant + timeout` cannot overflow.
-        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).min(u32::MAX as u64);
+        let ms = u64::try_from(cap_timeout(d).as_millis()).unwrap_or(u64::MAX);
         self.default_timeout_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
@@ -406,7 +417,9 @@ impl Peer {
         match crate::wire::build_hi(&table) {
             Ok(frame) => {
                 self.hi_sent.store(true, Ordering::Release);
-                let _ = self.tx.try_send(frame);
+                if self.tx.try_send(frame).is_err() {
+                    self.shutdown("cannot enqueue HI frame: outgoing queue full");
+                }
             }
             Err(e) => self.shutdown(&format!("cannot build HI frame: {e}")),
         }
@@ -480,7 +493,7 @@ impl Peer {
             let shm = self.shm.as_ref().ok_or_else(|| {
                 RpcErr::msg("strings/bytes require shared memory: set RPC_SHM")
             })?;
-            let quota = std::cmp::max(1, shm.slot_count() / 2 - 1);
+            let quota = class_quota(shm.slot_count());
             if e.blobs.len() > quota {
                 // Otherwise alloc_slots can never succeed and the caller would hang until slot_wait.
                 return Err(RpcErr::bad_params(format!(
@@ -597,7 +610,7 @@ impl Peer {
         }
         // Per-side, per-class quota: requests and responses each <= count/2-1, total <= count-2,
         // so a saturated request quota still leaves room to answer, and nested calls cannot deadlock.
-        let quota = std::cmp::max(1, shm.slot_count() / 2 - 1);
+        let quota = class_quota(shm.slot_count());
         let need = blobs.len();
         if need > quota {
             return None; // impossible to satisfy; never wait for the slot timeout
@@ -686,6 +699,7 @@ impl Peer {
         timeout: Duration,
         label: &str,
     ) -> Result<Out, RpcErr> {
+        let timeout = cap_timeout(timeout);
         // ids: parent odd (1,3,5...), child even (2,4,6...); wrap in u32 so the pending key
         // always matches the truncated u32 `id` carried by the wire frame.
         let id = (self.next_id.fetch_add(2, Ordering::Relaxed) as u32) as u64;
@@ -752,6 +766,10 @@ impl Peer {
         };
         match h.kind {
             wire::KIND_HI => {
+                if *self.ready_rx.borrow() != 0 {
+                    self.shutdown("duplicate HI frame after negotiation");
+                    return;
+                }
                 let Some(peer_table) = wire::parse_hi(&body) else {
                     self.shutdown("bad hi frame");
                     return;
@@ -941,8 +959,12 @@ impl Peer {
     }
 
     fn release_res_slot(&self, r: &wire::Res) {
-        // Every response slot lives in the peer region; ACK it on all paths (including errors and no-pending).
-        if r.slot != 0 {
+        // Every response slot lives in the peer region; ACK it on all paths (including errors and
+        // no-pending). Slots are 0-based, so slot 0 is a valid slot for RT_S/RT_J/RT_B; RT_NONE
+        // and RT_ERR only carry no slot when their slot field is 0.
+        let has_slot = r.slot != 0
+            || (r.rkind != wire::RT_NONE && r.rkind != wire::RT_ERR);
+        if has_slot {
             self.free_slots_blocking(&[r.slot]);
             self.kick_frees();
         }
@@ -1039,10 +1061,9 @@ impl Peer {
     }
 
     fn fail_all(&self, err: RpcErr) {
-        // Unblock `wait_ready` / `call` immediately on EOF instead of waiting out the handshake timeout.
-        if *self.ready_rx.borrow() == 0 {
-            let _ = self.ready.send(2);
-        }
+        // Unblock `wait_ready` / `call` immediately on EOF or protocol failure, including after HI
+        // (otherwise a post-negotiation shutdown would still let new calls enter the send path).
+        let _ = self.ready.send(2);
         for (_, tx) in self.pending().drain() {
             let _ = tx.send(Err(err.clone()));
         }
@@ -1065,5 +1086,42 @@ mod tests {
         assert_eq!(peer.default_timeout().as_millis(), u32::MAX as u128);
         peer.set_default_timeout(Duration::from_millis(1234));
         assert_eq!(peer.default_timeout(), Duration::from_millis(1234));
+    }
+
+    #[test]
+    fn caller_timeout_and_class_quota_are_saturated() {
+        assert_eq!(cap_timeout(Duration::MAX), Duration::from_millis(u32::MAX as u64));
+        assert_eq!(cap_timeout(Duration::from_secs(5)), Duration::from_secs(5));
+        assert_eq!(class_quota(1), 1);
+        assert_eq!(class_quota(2), 1);
+        assert_eq!(class_quota(4), 1);
+        assert_eq!(class_quota(8), 3);
+        assert_eq!(class_quota(12), 5);
+    }
+
+    #[tokio::test]
+    async fn hi_enqueue_failure_fails_closed() {
+        let (peer, _rx) = Peer::new("test", 1, None, 1);
+        peer.tx.try_send(wire::build_ack(&[])).unwrap();
+        peer.start();
+        assert_eq!(*peer.ready_rx.borrow(), 2);
+        assert!(peer.await_ready().await.unwrap_err().message.contains("channel closed"));
+    }
+
+    #[tokio::test]
+    async fn single_slot_arena_send_call_does_not_underflow_quota() {
+        let path = "/tmp/bb-regress-single.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 1).unwrap());
+        let (peer, mut rx) = Peer::new("test", 4, Some(shm), 1);
+        peer.send_call(wire::KIND_REQ, 0, 1, &json!(["x"]), Vec::new())
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame[4], wire::KIND_REQ);
+        let _ = std::fs::remove_file(path);
     }
 }
