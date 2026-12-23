@@ -4,8 +4,9 @@
 //! tokio's Stdin/Stdout hops through the blocking pool on every read and write (a oneshot round trip),
 //! adding tens of microseconds per round trip. A pipe is an O(µs) operation; raw fds are enough.
 //!
-//! The child inherits stderr for logs; only fd0/fd1 are pipes for the protocol, so any
-//! `console.log` in child code lands on stderr and can never corrupt the protocol channel.
+//! The child inherits stderr for logs; only fd0/fd1 are pipes for the protocol. Bun's
+//! `console.log` writes to fd1 (the protocol pipe) and would corrupt frames, so generated
+//! code and user code in the child must log via `console.error` (fd2) only.
 
 use std::io::{Read, Write};
 use std::sync::Arc;

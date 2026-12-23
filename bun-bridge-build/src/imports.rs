@@ -144,11 +144,26 @@ fn module_name(n: &ModuleExportName<'_>) -> String {
     }
 }
 
-/// Members touched through a namespace binding (`ns.foo`), from member access nodes
+/// Members touched through a namespace binding (`ns.foo`, `const { foo } = ns`), from AST nodes
 fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
     struct Members<'a> {
         ns: &'a str,
         out: Vec<String>,
+    }
+    impl<'a> Members<'a> {
+        fn binding_key(&mut self, p: &BindingProperty<'a>) {
+            if p.computed {
+                self.out.push(ALL.to_string());
+                return;
+            }
+            match &p.key {
+                PropertyKey::StaticIdentifier(i) => self.out.push(i.name.to_string()),
+                PropertyKey::StringLiteral(s) => {
+                    self.out.push(s.value.as_str().unwrap_or_default().to_string())
+                }
+                _ => self.out.push(ALL.to_string()),
+            }
+        }
     }
     impl<'a> Visit<'a> for Members<'a> {
         fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
@@ -160,6 +175,21 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
                 }
             }
             walk::walk_member_expression(self, m);
+        }
+        fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
+            if let (BindingPattern::ObjectPattern(op), Some(Expression::Identifier(o))) =
+                (&d.id, &d.init)
+            {
+                if o.name == self.ns {
+                    for p in &op.properties {
+                        self.binding_key(p);
+                    }
+                    if op.rest.is_some() {
+                        self.out.push(ALL.to_string());
+                    }
+                }
+            }
+            walk::walk_variable_declarator(self, d);
         }
     }
 
@@ -288,6 +318,47 @@ mod tests {
         let set = referenced(&files).unwrap();
         assert!(is_internal(&set, &files[0], "used"), "{set:?}");
         assert!(!is_internal(&set, &files[0], "untouched"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_destructuring_hides_members() {
+        let d = tmp("nsdestr");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function used(a: number): number { return a }\nexport function untouched(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import * as u from \"./util\";\nconst { used, untouched: alias } = u;\nexport function add(a: number): number { return used(a) + alias(a); }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(is_internal(&set, &files[0], "used"), "{set:?}");
+        assert!(is_internal(&set, &files[0], "untouched"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_rest_destructuring_hides_everything() {
+        let d = tmp("nsrest");
+        std::fs::write(d.join("util.ts"), "export function used(a: number): number { return a }\n").unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import * as u from \"./util\";\nconst { ...rest } = u;\nexport function add(a: number): number { return rest.used(a); }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(is_internal(&set, &files[0], "used"), "{set:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

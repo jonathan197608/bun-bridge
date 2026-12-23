@@ -515,11 +515,77 @@ fn simplify(t: &str) -> String {
     no_ws
 }
 
-/// Blank out comments, strings and template literals (keeping length and newlines)
+/// Whether a `/` at this point starts a regex literal rather than division.
+/// A `/` right after a token that can end an expression is division; after an operator,
+/// opening bracket, statement keyword or statement boundary it starts a regex.
+fn can_start_regex(b: &[u8], at: usize, last: u8, last2: u8) -> bool {
+    if last.is_ascii_alphanumeric() || matches!(last, b'_' | b'$') {
+        let mut s = at;
+        while s > 0 && (b[s - 1].is_ascii_alphanumeric() || matches!(b[s - 1], b'_' | b'$')) {
+            s -= 1;
+        }
+        let word = &b[s..at];
+        let is_prop = s > 0 && b[s - 1] == b'.';
+        return !is_prop
+            && matches!(
+                word,
+                b"return"
+                    | b"throw"
+                    | b"case"
+                    | b"typeof"
+                    | b"void"
+                    | b"delete"
+                    | b"in"
+                    | b"of"
+                    | b"instanceof"
+                    | b"new"
+                    | b"yield"
+                    | b"await"
+                    | b"else"
+                    | b"do"
+            );
+    }
+    !(matches!(last, b')' | b']' | b'"' | b'\'' | b'`')
+        || (last == b'+' && last2 == b'+')
+        || (last == b'-' && last2 == b'-'))
+}
+
+/// End offset (including flags) of the regex literal starting at `/`, or None if unclosed.
+fn regex_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i = (i + 2).min(b.len()),
+            b'\n' => return None,
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                return Some(j);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Blank out comments, strings, template literals and regex literals (keeping length and newlines)
 pub(crate) fn strip_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = vec![b' '; b.len()];
     let mut i = 0usize;
+    let mut last = b';'; // statement boundary: a leading `/` can start a regex
+    let mut last2 = b' ';
     while i < b.len() {
         match b[i] {
             b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
@@ -537,11 +603,31 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
                 }
                 i = (i + 2).min(b.len());
             }
+            b'/' if can_start_regex(b, i, last, last2) => {
+                if let Some(end) = regex_end(b, i) {
+                    for k in i..end {
+                        if b[k] != b'\n' {
+                            out[k] = b' ';
+                        }
+                    }
+                    i = end;
+                    last2 = last;
+                    last = b'/';
+                    continue;
+                }
+                out[i] = b'/';
+                last2 = last;
+                last = b'/';
+                i += 1;
+            }
             q @ (b'"' | b'\'' | b'`') => {
                 out[i] = q;
                 i += 1;
                 while i < b.len() {
                     if b[i] == b'\\' {
+                        if i + 1 < b.len() && b[i + 1] == b'\n' {
+                            out[i + 1] = b'\n';
+                        }
                         i += 2;
                         continue;
                     }
@@ -555,11 +641,14 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
                     }
                     i += 1;
                 }
+                last2 = last;
+                last = q;
             }
             c => {
                 out[i] = c;
-                if c == b'\n' {
-                    out[i] = b'\n';
+                if !c.is_ascii_whitespace() {
+                    last2 = last;
+                    last = c;
                 }
                 i += 1;
             }
@@ -713,6 +802,22 @@ export const f = async (s, buf) => buf;
         let s = "中文 export function f() {}";
         let off = "中".len() + 1; // inside '文'
         assert_eq!(find_export(s, off), Some("中文 ".len()));
+    }
+
+    #[test]
+    fn regex_literals_do_not_fake_exports_and_division_survives() {
+        let src = r#"
+const re = /export function ghost(a: number)/g;
+const re2 = /[/]export function phantom(a: number)/;
+export function real(a: number): number { return a / 2 / 3; }
+"#;
+        let got = scan_source(src, "t.ts").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "real");
+        let clean = strip_comments_and_strings(src);
+        assert_eq!(clean.len(), src.len());
+        assert!(clean.contains("a / 2 / 3"), "{clean}");
+        assert!(!clean.contains("export function ghost"), "{clean}");
     }
 
     #[test]

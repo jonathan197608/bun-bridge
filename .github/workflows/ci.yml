@@ -7,7 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,7 +22,7 @@ jobs:
         run: cargo test --workspace
       - name: 端到端（真编真跑 Bun 子端）
         run: |
-          rm -f /dev/shm/*.shm || true
+          rm -f /dev/shm/*.shm "$TMPDIR"bun-bridge-*.shm 2>/dev/null || true
           RPC_SHM_SLOT=$((32<<20)) RPC_SHM_COUNT=8 cargo run --release -p bun-bridge-demo
       - name: 公仓隐私自查
         env:

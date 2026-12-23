@@ -474,6 +474,7 @@ impl Peer {
         extra: Vec<Vec<u8>>,
     ) -> Result<(), RpcErr> {
         let mut e = encode_args(params, extra)?;
+        let mut reserved: Vec<(u32, u32)> = Vec::new();
         if !e.blobs.is_empty() {
             let shm = self.shm.as_ref().ok_or_else(|| {
                 RpcErr::msg("strings/bytes require shared memory: set RPC_SHM")
@@ -508,11 +509,29 @@ impl Peer {
                     e.vals[8 * i + 4..8 * i + 8].copy_from_slice(&len.to_le_bytes());
                 }
             }
+            reserved = descs;
         }
-        let frame = wire::build_call(kind, mi, id, &e.types, &e.vals).map_err(RpcErr::bad_params)?;
+        let release_local = |shm: &crate::shm::Shm, tag: &str| {
+            for (slot, _) in &reserved {
+                shm.release_tagged(*slot, tag);
+            }
+        };
+        let frame = match wire::build_call(kind, mi, id, &e.types, &e.vals) {
+            Ok(f) => f,
+            Err(err) => {
+                if let Some(shm) = &self.shm {
+                    release_local(shm, "send_call.build_failed");
+                }
+                return Err(RpcErr::bad_params(err));
+            }
+        };
         if self.send_frame(frame).await {
             Ok(())
         } else {
+            // The peer never received the frame, so it cannot ack our slots: reclaim them locally.
+            if let Some(shm) = &self.shm {
+                release_local(shm, "send_call.failed");
+            }
             Err(RpcErr::msg("send failed"))
         }
     }
@@ -547,7 +566,15 @@ impl Peer {
                 .await;
         };
         let (slot, len) = descs[0];
-        self.send_frame(wire::build_res(id, rkind, slot, len, &msg)).await
+        if self.send_frame(wire::build_res(id, rkind, slot, len, &msg)).await {
+            true
+        } else {
+            // No frame reached the peer, so no ack will come: reclaim our local slot.
+            if let Some(shm) = &self.shm {
+                shm.release_tagged(slot, "send_res.failed");
+            }
+            false
+        }
     }
 
     /// Reserve all slots or none before writing; timing out returns None (never falls back to inline)
@@ -586,8 +613,11 @@ impl Peer {
                 if descs.len() == need {
                     return Some(descs);
                 }
-                let slots: Vec<u32> = descs.iter().map(|d| d.0).collect();
-                self.frees.push(&slots); // not enough slots: give them all back and wait again
+                // Not enough slots for the whole blob set: release our local reservations (the
+                // peer never saw them, so `self.frees` / ACK is not appropriate) and wait again.
+                for (slot, _) in &descs {
+                    shm.release_tagged(*slot, "alloc_slots.partial");
+                }
                 continue;
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());

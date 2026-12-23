@@ -42,9 +42,9 @@ pub struct Shm {
 unsafe impl Send for Shm {}
 unsafe impl Sync for Shm {}
 
-fn round_up(n: usize, to: usize) -> usize {
-    (n + to - 1) / to * to
-}
+const LIMIT: usize = 0xffff_0000; // header offsets are u32; keep some headroom
+const MAX_SLOT_SIZE: usize = u32::MAX as usize;
+const MAX_SLOTS: usize = 1 << 20;
 
 fn rd_u32(map: &MmapMut, at: usize) -> u32 {
     u32::from_le_bytes(map[at..at + 4].try_into().unwrap())
@@ -103,8 +103,12 @@ fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
 }
 
 impl Shm {
-    fn file_len(slot_size: usize, slot_count: usize) -> usize {
-        round_up(HEADER_LEN + 2 * slot_size * slot_count, 4096)
+    fn file_len(slot_size: usize, slot_count: usize) -> Option<usize> {
+        let region = slot_size.checked_mul(slot_count)?.checked_mul(2)?;
+        HEADER_LEN
+            .checked_add(region)?
+            .checked_add(4095)
+            .map(|n| n / 4096 * 4096)
     }
 
     /// Creator side: region A belongs to self
@@ -132,20 +136,30 @@ impl Shm {
         if slot_size == 0 || slot_count == 0 {
             return Err(bad_shm("slot_size and slot_count must be non-zero"));
         }
+        // Header offsets are u32 and free/held vectors are materialized per slot; reject absurd
+        // values before any arithmetic so RPC_SHM_SLOT / RPC_SHM_COUNT can never overflow or OOM.
+        if slot_size > MAX_SLOT_SIZE || slot_count > MAX_SLOTS {
+            return Err(bad_shm("slot_size or slot_count exceeds supported range"));
+        }
         // Writing past tmpfs capacity raises SIGBUS, and header offsets are u32. Both caps constrain the slot count up front.
-        const LIMIT: usize = 0xffff_0000;
-        if Self::file_len(slot_size, slot_count) > LIMIT {
-            slot_count = ((LIMIT - HEADER_LEN) / (2 * slot_size)).max(1);
+        let len = Self::file_len(slot_size, slot_count)
+            .ok_or_else(|| bad_shm("shm size overflow"))?;
+        if len > LIMIT {
+            slot_count = ((LIMIT - HEADER_LEN) / 2 / slot_size).max(1);
         }
         let avail = Self::avail_bytes(path);
-        if avail > 0 && Self::file_len(slot_size, slot_count) as u64 > avail {
+        let len = Self::file_len(slot_size, slot_count)
+            .ok_or_else(|| bad_shm("shm size overflow"))?;
+        if avail > 0 && len as u64 > avail {
             let fit = ((avail as f64 * 0.9 - HEADER_LEN as f64) / (2.0 * slot_size as f64)) as usize;
             if fit < 1 {
+                let one = Self::file_len(slot_size, 1)
+                    .ok_or_else(|| bad_shm("shm size overflow"))?;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     format!(
                         "/dev/shm too small: one slot needs {} MiB, {} MiB available",
-                        Self::file_len(slot_size, 1) / 1024 / 1024,
+                        one / 1024 / 1024,
                         avail / 1024 / 1024
                     ),
                 ));
@@ -156,9 +170,10 @@ impl Shm {
                 slot_count,
                 fit
             );
-            slot_count = fit;
+            slot_count = fit.min(MAX_SLOTS);
         }
-        let len = Self::file_len(slot_size, slot_count);
+        let len = Self::file_len(slot_size, slot_count)
+            .ok_or_else(|| bad_shm("shm size overflow"))?;
         let f = open_arena(path, len)?;
 
         let mut map = unsafe { MmapOptions::new().len(len).map_mut(&f)? };
@@ -223,6 +238,9 @@ impl Shm {
         }
         let slot_size = rd_u32(&map, 8) as usize;
         let slot_count = rd_u32(&map, 12) as usize;
+        if slot_size > MAX_SLOT_SIZE || slot_count > MAX_SLOTS {
+            return Err(bad_shm("bad shm slot bounds"));
+        }
         let a_off = rd_u32(&map, 16) as usize;
         let a_len = rd_u32(&map, 20) as usize;
         let b_off = rd_u32(&map, 24) as usize;
@@ -279,11 +297,15 @@ impl Shm {
         }
     }
 
-    /// Copy bytes into an already reserved slot
-    pub fn put(&self, slot: u32, bytes: &[u8]) {
+    /// Copy bytes into an already reserved slot; returns false (instead of panicking) on bad bounds
+    pub fn put(&self, slot: u32, bytes: &[u8]) -> bool {
+        if (slot as usize) >= self.slot_count || bytes.len() > self.slot_size {
+            return false;
+        }
         let off = self.own_off + slot as usize * self.slot_size;
         let map = unsafe { &mut *self.map.get() };
         map[off..off + bytes.len()].copy_from_slice(bytes);
+        true
     }
 
     pub fn alloc_write(&self, bytes: &[u8]) -> Option<(u32, u32)> {

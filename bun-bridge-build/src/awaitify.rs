@@ -96,6 +96,9 @@ struct Collector<'a> {
     /// Lexical binding names per enclosing scope (module scope is index 0). Import bindings are
     /// intentionally excluded so passing an imported async function as a value is still caught.
     scopes: Vec<HashSet<String>>,
+    /// Local names destructured out of a namespace import (`const { leaf } = u`), which also must
+    /// be checked when used as values even though they are lexical bindings.
+    ns_bound: HashSet<String>,
 }
 
 impl<'a> Collector<'a> {
@@ -219,9 +222,9 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-        if !self.callee_spans.contains(&id.span.start)
-            && !self.scopes.iter().any(|s| s.contains(id.name.as_str()))
-        {
+        let is_local = self.scopes.iter().any(|s| s.contains(id.name.as_str()));
+        let is_ns_bound = self.ns_bound.contains(id.name.as_str());
+        if !self.callee_spans.contains(&id.span.start) && (!is_local || is_ns_bound) {
             let line = line_of(self.src, id.span.start);
             self.value_uses
                 .push((self.file, id.name.to_string(), id.span.start, line));
@@ -248,9 +251,7 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
-        if a.operator == AssignmentOperator::Assign {
-            self.allow(&a.right);
-        }
+        self.allow(&a.right);
         walk::walk_assignment_expression(self, a);
     }
 
@@ -366,6 +367,66 @@ impl<'a> Visit<'a> for Collector<'a> {
         self.allow(&s.argument);
         walk::walk_spread_element(self, s);
     }
+
+    fn visit_ts_as_expression(&mut self, e: &TSAsExpression<'a>) {
+        self.allow(&e.expression);
+        walk::walk_ts_as_expression(self, e);
+    }
+
+    fn visit_ts_satisfies_expression(&mut self, e: &TSSatisfiesExpression<'a>) {
+        self.allow(&e.expression);
+        walk::walk_ts_satisfies_expression(self, e);
+    }
+
+    fn visit_ts_non_null_expression(&mut self, e: &TSNonNullExpression<'a>) {
+        self.allow(&e.expression);
+        walk::walk_ts_non_null_expression(self, e);
+    }
+
+    fn visit_switch_statement(&mut self, s: &SwitchStatement<'a>) {
+        self.allow(&s.discriminant);
+        walk::walk_switch_statement(self, s);
+    }
+
+    fn visit_switch_case(&mut self, c: &SwitchCase<'a>) {
+        if let Some(test) = &c.test {
+            self.allow(test);
+        }
+        walk::walk_switch_case(self, c);
+    }
+
+    fn visit_for_of_statement(&mut self, s: &ForOfStatement<'a>) {
+        self.allow(&s.right);
+        walk::walk_for_of_statement(self, s);
+    }
+
+    fn visit_for_in_statement(&mut self, s: &ForInStatement<'a>) {
+        self.allow(&s.right);
+        walk::walk_for_in_statement(self, s);
+    }
+
+    fn visit_new_expression(&mut self, e: &NewExpression<'a>) {
+        for a in &e.arguments {
+            if let Some(x) = a.as_expression() {
+                self.allow(x);
+            }
+        }
+        walk::walk_new_expression(self, e);
+    }
+
+    fn visit_yield_expression(&mut self, e: &YieldExpression<'a>) {
+        if let Some(arg) = &e.argument {
+            self.allow(arg);
+        }
+        walk::walk_yield_expression(self, e);
+    }
+
+    fn visit_sequence_expression(&mut self, e: &SequenceExpression<'a>) {
+        for x in &e.expressions {
+            self.allow(x);
+        }
+        walk::walk_sequence_expression(self, e);
+    }
 }
 
 impl<'a> Collector<'a> {
@@ -386,12 +447,43 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             file_of.entry(c).or_insert(i);
         }
     }
+    // 1. Collect module-level names (including namespace destructuring) before visiting calls,
+    //    so `const { leaf } = u` resolves like `import { leaf } from "./util"`.
+    let mut locals: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
+    let mut exports: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
+    let mut imported: Vec<HashMap<String, (PathBuf, String)>> = vec![HashMap::new(); sources.len()];
+    let mut namespaces: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
+    let mut defaults: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
+    let mut export_refs: Vec<HashSet<u32>> = vec![HashSet::new(); sources.len()];
+    let mut ns_bound: Vec<HashSet<String>> = vec![HashSet::new(); sources.len()];
+
+    for (i, src) in sources.iter().enumerate() {
+        let alloc = Allocator::default();
+        let program = ast::parse(&alloc, &paths[i], src)?;
+        collect_names(
+            &program,
+            &paths[i],
+            &mut locals[i],
+            &mut exports[i],
+            &mut imported[i],
+            &mut namespaces[i],
+            &mut defaults[i],
+            &mut export_refs[i],
+        );
+        collect_ns_destructuring(
+            &program,
+            &paths[i],
+            &namespaces[i],
+            &mut imported[i],
+            &mut ns_bound[i],
+        )?;
+    }
+
+    // 2. Collect functions, calls and awaitable positions
     let mut fns: Vec<FnInfo> = Vec::new();
     let mut calls: Vec<CallSite> = Vec::new();
     let mut value_uses: Vec<(usize, String, u32, usize)> = Vec::new();
     let mut member_uses: Vec<(usize, String, String, u32, usize)> = Vec::new();
-
-    // 1. Collect functions, calls and awaitable positions
     for (i, src) in sources.iter().enumerate() {
         let host: HashSet<String> =
             hostcalls::required_host_calls(&paths[i], src)?.into_iter().collect();
@@ -410,6 +502,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             value_uses: Vec::new(),
             member_uses: Vec::new(),
             scopes: vec![HashSet::new()],
+            ns_bound: ns_bound[i].clone(),
         };
         c.visit_program(&program);
         let base = fns.len();
@@ -427,33 +520,12 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         member_uses.extend(c.member_uses);
     }
 
-    // 2. Resolve call targets: local functions first, then imported ones
+    // 3. Resolve call targets: local functions first, then imported ones
     let index: HashMap<(usize, u32), usize> = fns
         .iter()
         .enumerate()
         .map(|(i, f)| ((f.file, f.span), i))
         .collect();
-    let mut locals: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
-    let mut exports: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
-    let mut imported: Vec<HashMap<String, (PathBuf, String)>> = vec![HashMap::new(); sources.len()];
-    let mut namespaces: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
-    let mut defaults: Vec<HashMap<String, PathBuf>> = vec![HashMap::new(); sources.len()];
-    let mut export_refs: Vec<HashSet<u32>> = vec![HashSet::new(); sources.len()];
-
-    for (i, src) in sources.iter().enumerate() {
-        let alloc = Allocator::default();
-        let program = ast::parse(&alloc, &paths[i], src)?;
-        collect_names(
-            &program,
-            &paths[i],
-            &mut locals[i],
-            &mut exports[i],
-            &mut imported[i],
-            &mut namespaces[i],
-            &mut defaults[i],
-            &mut export_refs[i],
-        );
-    }
 
     for s in &mut calls {
         if s.is_host {
@@ -579,6 +651,24 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             ));
         }
     }
+    for (file, name, _start, line) in &value_uses {
+        let Some((target, exported)) = imported[*file].get(name) else {
+            continue;
+        };
+        let Some(ti) = file_of.get(target).copied() else {
+            continue;
+        };
+        let Some(&pos) = exports[ti].get(exported).and_then(|p| index.get(&(ti, *p)))
+        else {
+            continue;
+        };
+        if fns[pos].needs_async {
+            return Err(format!(
+                "{}:{line}: `{name}` reaches a host call and therefore becomes async, but it is used as a value here; a consumer would get a Promise — call it at the call site instead",
+                paths[*file].display()
+            ));
+        }
+    }
     for (file, obj, prop, _start, line) in &member_uses {
         let Some(target) = namespaces[*file].get(obj).and_then(|p| file_of.get(p)) else {
             continue;
@@ -616,6 +706,15 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
                 }
                 if let Some(n) = &f.name {
                     awakened.insert((i, n.clone()));
+                } else {
+                    // Arrow / function expressions have no `FnInfo.name`: map the rewritten
+                    // function's span back to every export bound to it (including aliases and
+                    // `export default`) so the generated wrapper is async, not sync.
+                    for (export_name, pos) in &exports[i] {
+                        if *pos == f.span {
+                            awakened.insert((i, export_name.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -763,6 +862,85 @@ fn collect_names(
             }
             _ => {}
         }
+    }
+}
+
+/// Resolve `const { leaf, other: alias } = ns` (namespace destructuring) into regular imported
+/// bindings, so calls through the destructured name get `await` propagation. Anything not statically
+/// resolvable fails closed: an unawaited Promise must never reach the wire.
+fn collect_ns_destructuring(
+    program: &Program<'_>,
+    path: &Path,
+    namespaces: &HashMap<String, PathBuf>,
+    imported: &mut HashMap<String, (PathBuf, String)>,
+    ns_bound: &mut HashSet<String>,
+) -> Result<(), String> {
+    struct Destruct<'a> {
+        path: &'a Path,
+        namespaces: &'a HashMap<String, PathBuf>,
+        imported: &'a mut HashMap<String, (PathBuf, String)>,
+        ns_bound: &'a mut HashSet<String>,
+        err: Option<String>,
+    }
+    impl<'a> Destruct<'a> {
+        fn fail(&mut self, what: &str) {
+            if self.err.is_none() {
+                self.err = Some(format!(
+                    "{}: `{what}` cannot be statically resolved; awaitify fails closed instead of emitting a silent Promise",
+                    self.path.display()
+                ));
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Destruct<'a> {
+        fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
+            if let (BindingPattern::ObjectPattern(op), Some(Expression::Identifier(o))) =
+                (&d.id, &d.init)
+            {
+                if let Some(target) = self.namespaces.get(o.name.as_str()) {
+                    if op.rest.is_some() {
+                        self.fail("namespace rest destructuring");
+                    }
+                    for p in &op.properties {
+                        if p.computed {
+                            self.fail("computed namespace destructuring");
+                            continue;
+                        }
+                        let key = match &p.key {
+                            PropertyKey::StaticIdentifier(i) => i.name.to_string(),
+                            PropertyKey::StringLiteral(s) => {
+                                s.value.as_str().unwrap_or_default().to_string()
+                            }
+                            _ => {
+                                self.fail("unsupported namespace destructuring key");
+                                continue;
+                            }
+                        };
+                        let BindingPattern::BindingIdentifier(b) = &p.value else {
+                            self.fail("nested namespace destructuring");
+                            continue;
+                        };
+                        self.imported
+                            .insert(b.name.to_string(), (target.clone(), key));
+                        self.ns_bound.insert(b.name.to_string());
+                    }
+                }
+            }
+            walk::walk_variable_declarator(self, d);
+        }
+    }
+
+    let mut v = Destruct {
+        path,
+        namespaces,
+        imported,
+        ns_bound,
+        err: None,
+    };
+    v.visit_program(program);
+    match v.err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -1068,6 +1246,104 @@ mod tests {
         let p = one(&d, "a.ts", src);
         assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("function g"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn arrow_function_export_is_reported_in_awakened() {
+        let d = tmp("arrowawake");
+        let src = "export const readHost = (k: string): string => hostGet(k);\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("async (k: string): Promise<string> => await hostGet(k)"), "{}", p.sources[0]);
+        assert!(p.awakened.contains(&(0, "readHost".to_string())), "{:?}", p.awakened);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_destructuring_propagates_await() {
+        let d = tmp("nsdestr");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        let sa = "import * as u from \"./util\";\nconst { leaf } = u;\nexport function top(k: string): string {\n  return leaf(k) + \"!\";\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let p = plan(&paths, &[su.to_string(), sa.to_string()]).expect("plan");
+        assert!(p.sources[0].contains("async function leaf"), "{}", p.sources[0]);
+        assert!(p.sources[1].contains("async function top"), "{}", p.sources[1]);
+        assert!(p.sources[1].contains("await leaf(k)"), "{}", p.sources[1]);
+        assert_eq!(p.awaits, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_destructuring_alias_and_value_use_fail_closed() {
+        let d = tmp("nsalias");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        std::fs::write(&util, su).unwrap();
+        let pu = std::fs::canonicalize(&util).unwrap();
+        let sa = "import * as u from \"./util\";\nconst { leaf: l } = u;\nexport function top(k: string): string {\n  return l(k) + \"!\";\n}\n";
+        std::fs::write(&a, sa).unwrap();
+        let pa = std::fs::canonicalize(&a).unwrap();
+        let p = plan(&vec![pu.clone(), pa.clone()], &[su.to_string(), sa.to_string()]).expect("plan");
+        assert!(p.sources[1].contains("await l(k)"), "{}", p.sources[1]);
+
+        let sv = "import * as u from \"./util\";\nconst { leaf } = u;\nexport function top(keys: string[]): string[] {\n  return keys.map(leaf);\n}\n";
+        std::fs::write(&a, sv).unwrap();
+        let err = plan(&vec![pu, pa], &[su.to_string(), sv.to_string()]).unwrap_err();
+        assert!(err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn namespace_destructuring_rest_fails_closed() {
+        let d = tmp("nsrest");
+        let util = d.join("util.ts");
+        let a = d.join("a.ts");
+        let su = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        let sa = "import * as u from \"./util\";\nconst { ...rest } = u;\nexport function top(k: string): string {\n  return rest.leaf(k);\n}\n";
+        std::fs::write(&util, su).unwrap();
+        std::fs::write(&a, sa).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&util).unwrap(),
+            std::fs::canonicalize(&a).unwrap(),
+        ];
+        let err = plan(&paths, &[su.to_string(), sa.to_string()]).unwrap_err();
+        assert!(err.contains("fails closed"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn awaitable_expression_positions() {
+        let d = tmp("awaitable");
+        let src = "export function f(k: string): string {\n\
+            \x20 const s = hostGet(k) as string;\n\
+            \x20 const t = hostGet(k) satisfies string;\n\
+            \x20 switch (hostGet(k)) { case hostGet(k): break; }\n\
+            \x20 for (const c of hostGet(k)) { void c; }\n\
+            \x20 for (const c in hostGet(k)) { void c; }\n\
+            \x20 new Object(hostGet(k));\n\
+            \x20 return hostGet(k)!;\n\
+            }\n";
+        let p = one(&d, "a.ts", src);
+        assert_eq!(p.awaits, 8, "{}", p.sources[0]);
+        assert!(p.sources[0].contains("await hostGet(k) as string"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("await hostGet(k) satisfies string"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("switch (await hostGet(k))"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("case await hostGet(k):"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("for (const c of await hostGet(k))"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("for (const c in await hostGet(k))"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("new Object(await hostGet(k))"), "{}", p.sources[0]);
+        assert!(p.sources[0].contains("return await hostGet(k)!"), "{}", p.sources[0]);
+        let alloc = Allocator::default();
+        ast::parse(&alloc, &d.join("a.ts"), &p.sources[0])
+            .expect("rewritten source must still parse as valid TS");
         let _ = std::fs::remove_dir_all(&d);
     }
 

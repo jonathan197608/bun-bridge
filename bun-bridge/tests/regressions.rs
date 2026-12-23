@@ -111,6 +111,41 @@ fn shm_open_validates_header_and_layout() {
 }
 
 #[test]
+fn shm_create_rejects_overflow_and_put_bounds_do_not_panic() {
+    let p = "/tmp/bb-regress-overflow.shm";
+    let _ = std::fs::remove_file(p);
+    assert!(Shm::create(p, usize::MAX, 1).is_err(), "slot_size overflow must return Err");
+    assert!(Shm::create(p, 1024, usize::MAX).is_err(), "slot_count overflow must return Err");
+    assert!(Shm::create(p, (u32::MAX as usize) + 1, 1).is_err(), "u32 slot_size cap");
+    assert!(Shm::create(p, 0, 8).is_err());
+
+    let shm = Shm::create(p, 1024, 2).unwrap();
+    assert!(!shm.put(2, b"x"), "out-of-range slot must be rejected");
+    assert!(!shm.put(0, &vec![0u8; 1025]), "oversized payload must be rejected");
+    assert_eq!(shm.free_count(), 2, "rejected put must not consume a slot");
+    let slot = shm.alloc(4).unwrap();
+    assert!(shm.put(slot, b"abcd"));
+    drop(shm);
+    let _ = std::fs::remove_file(p);
+}
+
+#[tokio::test]
+async fn send_failure_reclaims_local_slots() {
+    let path = "/tmp/bb-regress-sendfail.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 1024, 8).unwrap());
+    let (peer, rx) = Peer::new("rust-parent", 16, Some(shm.clone()), 1);
+    peer.dispatch(hi_with_m()[4..].to_vec());
+    drop(rx); // every subsequent send_frame fails
+    let err = peer.call("m", json!(["hello"])).await.unwrap_err();
+    assert!(err.message.contains("send failed"), "{err}");
+    assert_eq!(shm.free_count(), 8, "local slot leaked on send failure");
+    assert_eq!(shm.held_count(None), 0);
+    drop(peer);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn parse_ack_caps_capacity_by_frame_length() {
     let mut body = vec![0u8; 20];
     body[0] = wire::KIND_ACK;

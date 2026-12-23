@@ -302,6 +302,59 @@ fn namespace_import_chain_is_rewritten_on_mirror() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn arrow_export_wrapper_is_async() {
+    let root = tempdir("arrowasync");
+    std::fs::write(
+        root.join("src/a.ts"),
+        "declare const hostGet: (k: string) => string;\n\
+         export const readHost = (k: string): string => hostGet(k);\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    assert!(art.methods[0].is_async, "{:?}", art.methods);
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("async (p: any[]"), "{entry}");
+    assert!(entry.contains("const r = await m0.readHost"), "{entry}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn namespace_destructuring_chain_is_rewritten_on_mirror() {
+    let root = tempdir("nsdestr");
+    std::fs::write(
+        root.join("src/util.ts"),
+        "export function leaf(k: string): string { return hostGet(k); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "import * as u from \"./util\";\n\
+         const { leaf } = u;\n\
+         export function top(k: string): string { return leaf(k) + \"!\"; }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    let methods: Vec<&str> = art.methods.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(methods, vec!["a.top"], "{methods:?}");
+    assert!(art.methods[0].is_async, "{:?}", art.methods);
+    assert_eq!(art.hidden, vec!["util.leaf".to_string()], "{:?}", art.hidden);
+    let a = std::fs::read_to_string(out.join("src/a.ts")).unwrap();
+    assert!(a.contains("export async function top"), "{a}");
+    assert!(a.contains("return await leaf(k)"), "{a}");
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("const r = await m0.top"), "{entry}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 #[test]
 fn mirror_tree_does_not_follow_symlink_loops() {

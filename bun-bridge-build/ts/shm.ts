@@ -35,6 +35,15 @@ function openArena(path: string, size?: number): { fd: number; fresh: boolean } 
 }
 const roundUp = (n: number, to: number) => Math.ceil(n / to) * to;
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)} MiB`;
+const MAX_SLOT_SIZE = 0xffff_ffff;
+const MAX_SLOTS = 1 << 20;
+
+/** Map through the kernel alias of the fd already validated, never by re-opening `path` (TOCTOU). */
+function fdAlias(fd: number): string {
+  return process.platform === "darwin" || process.platform === "freebsd"
+    ? `/dev/fd/${fd}`
+    : `/proc/self/fd/${fd}`;
+}
 
 export class ShmArena {
   private free: number[];
@@ -64,6 +73,12 @@ export class ShmArena {
 
   /** Creator side: region A belongs to self */
   static create(path: string, slotSize: number, count: number): ShmArena {
+    if (
+      !Number.isInteger(slotSize) || slotSize <= 0 || slotSize > MAX_SLOT_SIZE ||
+      !Number.isInteger(count) || count <= 0 || count > MAX_SLOTS
+    ) {
+      throw new Error("slotSize and count must be positive integers within supported range");
+    }
     // Writing past tmpfs capacity raises SIGBUS, so clamp the slot count by free space and the u32 offset cap first
     const LIMIT = 0xffff_0000; // header offsets are u32; keep some headroom
     let n = count;
@@ -95,12 +110,14 @@ export class ShmArena {
     buf.writeUInt32LE(bOff, 24);
     buf.writeUInt32LE(aLen, 28);
     const { fd } = openArena(path, size);
+    let map: Uint8Array;
     try {
       fs.writeSync(fd, buf, 0, buf.length, 0);
+      map = (Bun as any).mmap(fdAlias(fd), { shared: true }) as Uint8Array;
     } finally {
       fs.closeSync(fd);
     }
-    const map = (Bun as any).mmap(path, { shared: true }) as Uint8Array;
+    if (map.byteLength < size) throw new Error("bad shm region layout");
     return new ShmArena(map, slotSize, count, aOff, bOff);
   }
 
@@ -117,34 +134,31 @@ export class ShmArena {
         got += n;
       }
       fileSize = fs.fstatSync(fd).size;
+      if (got < HEADER_LEN || hdr.toString("ascii", 0, 4) !== "RSHM") {
+        throw new Error("bad shm magic");
+      }
+      if (hdr.readUInt32LE(4) !== 1) throw new Error("bad shm version");
+      const slotSize = hdr.readUInt32LE(8);
+      const count = hdr.readUInt32LE(12);
+      const aOff = hdr.readUInt32LE(16);
+      const aLen = hdr.readUInt32LE(20);
+      const bOff = hdr.readUInt32LE(24);
+      const bLen = hdr.readUInt32LE(28);
+      const expected = slotSize * count;
+      if (
+        !slotSize || !count || count > MAX_SLOTS ||
+        aLen !== expected || bLen !== expected ||
+        aOff < HEADER_LEN || aOff + aLen !== bOff ||
+        bOff + bLen > fileSize
+      ) {
+        throw new Error("bad shm region layout");
+      }
+      const map = (Bun as any).mmap(fdAlias(fd), { shared: true }) as Uint8Array;
+      if (map.byteLength < bOff + bLen) throw new Error("bad shm region layout");
+      return new ShmArena(map, slotSize, count, bOff, aOff);
     } finally {
       fs.closeSync(fd);
     }
-    if (got < HEADER_LEN || hdr.toString("ascii", 0, 4) !== "RSHM") {
-      throw new Error("bad shm magic");
-    }
-    if (hdr.readUInt32LE(4) !== 1) throw new Error("bad shm version");
-    const slotSize = hdr.readUInt32LE(8);
-    const count = hdr.readUInt32LE(12);
-    const aOff = hdr.readUInt32LE(16);
-    const aLen = hdr.readUInt32LE(20);
-    const bOff = hdr.readUInt32LE(24);
-    const bLen = hdr.readUInt32LE(28);
-    const expected = slotSize * count;
-    if (
-      !slotSize ||
-      !count ||
-      aLen !== expected ||
-      bLen !== expected ||
-      aOff < HEADER_LEN ||
-      aOff + aLen !== bOff ||
-      bOff + bLen > fileSize
-    ) {
-      throw new Error("bad shm region layout");
-    }
-    const map = (Bun as any).mmap(path, { shared: true }) as Uint8Array;
-    if (map.byteLength < bOff + bLen) throw new Error("bad shm region layout");
-    return new ShmArena(map, slotSize, count, bOff, aOff);
   }
 
   /** Reserve without writing (retries avoid duplicate memcpy); returns null when no slot is free or the payload is too large */
@@ -179,11 +193,20 @@ export class ShmArena {
 
   /** Copy bytes into an already reserved slot */
   put(slot: number, bytes: Uint8Array) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this.count || bytes.length > this.slotSize) {
+      throw new RangeError("shm put out of bounds");
+    }
     this.map.set(bytes, this.ownOff + slot * this.slotSize);
   }
 
   /** Writable view of a reserved slot (lets encodeInto write straight into shared memory, saving a large copy) */
   ownView(slot: number, len: number): Uint8Array {
+    if (
+      !Number.isInteger(slot) || slot < 0 || slot >= this.count ||
+      !Number.isInteger(len) || len < 0 || len > this.slotSize
+    ) {
+      throw new RangeError("shm ownView out of bounds");
+    }
     const off = this.ownOff + slot * this.slotSize;
     return this.map.subarray(off, off + len);
   }
@@ -196,13 +219,16 @@ export class ShmArena {
   }
 
   view(slot: number, len: number): Uint8Array | null {
-    if (slot >= this.count || len > this.slotSize) return null;
+    if (
+      !Number.isInteger(slot) || slot < 0 || slot >= this.count ||
+      !Number.isInteger(len) || len < 0 || len > this.slotSize
+    ) return null;
     const off = this.peerOff + slot * this.slotSize;
     return this.map.subarray(off, off + len);
   }
 
   release(slot: number) {
-    if (slot >= this.count) return;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this.count) return;
     const wasHeld = this.held.delete(slot);
     if (TRACE_SLOT && !wasHeld) {
       console.error(`[slot] RELEASE-NOT-HELD ${slot} free=${this.free.length}`);

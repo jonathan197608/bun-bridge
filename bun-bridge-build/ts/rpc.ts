@@ -356,7 +356,15 @@ export class RpcEndpoint {
     const name = this.table[msg.mi];
     const h = name === undefined ? undefined : this.local.get(name);
     if (!h) {
-      this.emitErr(msg.i, `method not found: mi=${msg.mi}`);
+      try {
+        await this.emitErr(msg.i, `method not found: mi=${msg.mi}`);
+      } finally {
+        // The peer's request slots are ours to ack even when the method is unknown.
+        if (deferred.length) {
+          this.frees.push(...deferred);
+          this.kickFrees();
+        }
+      }
       return;
     }
     this.inflight++;
@@ -379,7 +387,13 @@ export class RpcEndpoint {
   private onNotify(msg: any, deferred: number[] = []) {
     const name = this.table[msg.mi];
     const h = name === undefined ? undefined : this.local.get(name);
-    if (!h) return;
+    if (!h) {
+      if (deferred.length) {
+        this.frees.push(...deferred);
+        this.kickFrees();
+      }
+      return;
+    }
     Promise.resolve()
       .then(() => h(msg.p ?? [], this))
       .catch(() => {})
@@ -407,7 +421,7 @@ export class RpcEndpoint {
     // A single out-of-band block exceeds a slot: do not fall back to inline (it would blow the 64 MiB frame), fail
     const cap = this.shm ? this.shm.slotSize : MAX_FRAME;
     for (const v of Array.isArray(params) ? params : []) {
-      const n = typeof v === "string" ? v.length : v instanceof RawBytes ? v.bytes.length : 0;
+      const n = typeof v === "string" ? RpcEndpoint.byteLen(v) : v instanceof RawBytes ? v.bytes.length : 0;
       if (n > cap) {
         return Promise.reject(
           new RpcError(`payload ${n} > slot ${cap}: raise RPC_SHM_SLOT`),
