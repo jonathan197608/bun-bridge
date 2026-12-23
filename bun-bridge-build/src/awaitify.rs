@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
+
 use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeFlags;
 
@@ -84,6 +85,10 @@ struct Collector<'a> {
     awaitable: HashSet<u32>,
     /// Call expressions already wrapped in `await`
     awaited: HashSet<u32>,
+    /// Callee identifier positions, so a plain mention can be told apart from a call
+    callee_spans: HashSet<u32>,
+    /// `(file, name, start, line)` for identifiers used as values (not called, not exported)
+    value_uses: Vec<(usize, String, u32, usize)>,
 }
 
 impl<'a> Collector<'a> {
@@ -143,6 +148,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             let before = &self.src[..start as usize];
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().map(|s| s.chars().count() + 1).unwrap_or(1);
+            self.callee_spans.insert(id.span.start);
             self.calls.push(CallSite {
                 file: self.file,
                 is_host: self.host.contains(&name),
@@ -165,6 +171,15 @@ impl<'a> Visit<'a> for Collector<'a> {
             }
         }
         walk::walk_call_expression(self, e);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if !self.callee_spans.contains(&id.span.start) {
+            let line = line_of(self.src, id.span.start);
+            self.value_uses
+                .push((self.file, id.name.to_string(), id.span.start, line));
+        }
+        walk::walk_identifier_reference(self, id);
     }
 
     // ---- positions where `await` is legal and the value is consumed ----
@@ -301,6 +316,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let file_of: HashMap<PathBuf, usize> = paths.iter().enumerate().map(|(i, p)| (p.clone(), i)).collect();
     let mut fns: Vec<FnInfo> = Vec::new();
     let mut calls: Vec<CallSite> = Vec::new();
+    let mut value_uses: Vec<(usize, String, u32, usize)> = Vec::new();
 
     // 1. Collect functions, calls and awaitable positions
     for (i, src) in sources.iter().enumerate() {
@@ -317,6 +333,8 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             stack: Vec::new(),
             awaitable: HashSet::new(),
             awaited: HashSet::new(),
+            callee_spans: HashSet::new(),
+            value_uses: Vec::new(),
         };
         c.visit_program(&program);
         let base = fns.len();
@@ -330,6 +348,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             s.awaited = c.awaited.contains(&s.call_start);
             calls.push(s);
         }
+        value_uses.extend(c.value_uses);
     }
 
     // 2. Resolve call targets: local functions first, then imported ones
@@ -341,11 +360,19 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
     let mut locals: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
     let mut exports: Vec<HashMap<String, u32>> = vec![HashMap::new(); sources.len()];
     let mut imported: Vec<HashMap<String, (PathBuf, String)>> = vec![HashMap::new(); sources.len()];
+    let mut export_refs: Vec<HashSet<u32>> = vec![HashSet::new(); sources.len()];
 
     for (i, src) in sources.iter().enumerate() {
         let alloc = Allocator::default();
         let program = ast::parse(&alloc, &paths[i], src)?;
-        collect_names(&program, &paths[i], &mut locals[i], &mut exports[i], &mut imported[i]);
+        collect_names(
+            &program,
+            &paths[i],
+            &mut locals[i],
+            &mut exports[i],
+            &mut imported[i],
+            &mut export_refs[i],
+        );
     }
 
     for s in &mut calls {
@@ -412,6 +439,23 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         }
     }
 
+    // 4b. A function that reaches a host call must be called, not passed around: a consumer
+    //     (`arr.map(f)`, `setTimeout(f, 0)`, `const cb = f`) would receive a Promise.
+    for (file, name, start, line) in &value_uses {
+        if export_refs[*file].contains(start) {
+            continue;
+        }
+        let is_async_fn = fns
+            .iter()
+            .any(|f| f.file == *file && f.needs_async && f.name.as_deref() == Some(name.as_str()));
+        if is_async_fn {
+            return Err(format!(
+                "{}:{line}: `{name}` reaches a host call and therefore becomes async, but it is used as a value here; a consumer would get a Promise — call it at the call site instead",
+                paths[*file].display()
+            ));
+        }
+    }
+
     // 5. Emit: insert `async ` in front of the function and `await ` in front of the callee
     let mut out_sources = Vec::with_capacity(sources.len());
     let mut changed = Vec::with_capacity(sources.len());
@@ -472,6 +516,7 @@ fn collect_names(
     locals: &mut HashMap<String, u32>,
     exports: &mut HashMap<String, u32>,
     imported: &mut HashMap<String, (PathBuf, String)>,
+    export_refs: &mut HashSet<u32>,
 ) {
     for stmt in &program.body {
         match stmt {
@@ -525,6 +570,8 @@ fn collect_names(
                 for s in &e.specifiers {
                     let local = module_name(&s.local);
                     let exported = module_name(&s.exported);
+                    // `export { f }` mentions `f` but does not consume its value
+                    export_refs.insert(module_name_span(&s.local));
                     if let Some(p) = locals.get(&local).copied() {
                         exports.insert(exported, p);
                     }
@@ -563,6 +610,18 @@ fn type_span(src: &str, ann: Option<&TSTypeAnnotation<'_>>) -> Option<(u32, u32)
         }
         None => Some((s as u32, e as u32)),
     }
+}
+
+fn module_name_span(n: &ModuleExportName<'_>) -> u32 {
+    match n {
+        ModuleExportName::IdentifierName(i) => i.span.start,
+        ModuleExportName::IdentifierReference(i) => i.span.start,
+        ModuleExportName::StringLiteral(s) => s.span.start,
+    }
+}
+
+fn line_of(src: &str, pos: u32) -> usize {
+    src[..(pos as usize).min(src.len())].matches('\n').count() + 1
 }
 
 fn module_name(n: &ModuleExportName<'_>) -> String {
@@ -656,6 +715,54 @@ mod tests {
         let p = one(&d, "a.ts", src);
         assert!(p.sources[0].contains("async (m: string)"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("await hostGet(m)"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn passing_an_async_ified_function_as_a_value_fails() {
+        let d = tmp("value");
+        let p = d.join("a.ts");
+        let src = "function toAsync(k: string): string {\n  return hostGet(k);\n}\nexport function all(keys: string[]): string[] {\n  return keys.map(toAsync);\n}\n";
+        std::fs::write(&p, src).unwrap();
+        let paths = vec![std::fs::canonicalize(&p).unwrap()];
+        let err = plan(&paths, &[src.to_string()]).unwrap_err();
+        assert!(err.contains("used as a value"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn re_export_is_not_a_value_use() {
+        let d = tmp("reexport");
+        let src = "function read(k: string): string {\n  return hostGet(k);\n}\nexport { read };\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.sources[0].contains("async function read"), "{}", p.sources[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn three_level_chain_crossing_files_is_fully_async() {
+        let d = tmp("three");
+        let a = d.join("a.ts");
+        let b = d.join("b.ts");
+        let c = d.join("c.ts");
+        let sa = "export function leaf(k: string): string {\n  return hostGet(k);\n}\n";
+        let sb = "import { leaf } from \"./a\";\nexport function mid(k: string): string {\n  return leaf(k);\n}\n";
+        let sc = "import { mid } from \"./b\";\nexport function top(k: string): string {\n  return mid(k);\n}\n";
+        std::fs::write(&a, sa).unwrap();
+        std::fs::write(&b, sb).unwrap();
+        std::fs::write(&c, sc).unwrap();
+        let paths = vec![
+            std::fs::canonicalize(&a).unwrap(),
+            std::fs::canonicalize(&b).unwrap(),
+            std::fs::canonicalize(&c).unwrap(),
+        ];
+        let p = plan(&paths, &[sa.to_string(), sb.to_string(), sc.to_string()]).expect("plan");
+        assert!(p.sources[0].contains("async function leaf"), "{}", p.sources[0]);
+        assert!(p.sources[1].contains("async function mid"), "{}", p.sources[1]);
+        assert!(p.sources[1].contains("await leaf(k)"), "{}", p.sources[1]);
+        assert!(p.sources[2].contains("async function top"), "{}", p.sources[2]);
+        assert!(p.sources[2].contains("await mid(k)"), "{}", p.sources[2]);
+        assert_eq!(p.awaits, 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 
