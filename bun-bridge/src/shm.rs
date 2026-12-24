@@ -540,11 +540,14 @@ mod tests {
     #[test]
     fn remove_fresh_only_unlinks_its_own_inode() {
         let p = "/tmp/bb-remove-fresh-inode.shm";
+        let bak = "/tmp/bb-remove-fresh-inode.bak";
         let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(bak);
         std::fs::write(p, b"original").unwrap();
         let ident = file_identity(&std::fs::File::open(p).unwrap());
-        // Replace the path with a different inode (as another process could).
-        std::fs::remove_file(p).unwrap();
+        // Rename the original away (keeping its inode alive) before creating the replacement:
+        // tmpfs can immediately reuse a just-unlinked inode, which would make the two ids equal.
+        std::fs::rename(p, bak).unwrap();
         std::fs::write(p, b"replacement").unwrap();
         let other = file_identity(&std::fs::File::open(p).unwrap());
         assert_ne!(ident, other);
@@ -552,5 +555,6 @@ mod tests {
         assert_eq!(std::fs::read(p).unwrap(), b"replacement", "replaced path must survive cleanup");
         remove_fresh(std::path::Path::new(p), other);
         assert!(std::fs::metadata(p).is_err(), "matching inode must be removed");
+        let _ = std::fs::remove_file(bak);
     }
 }
