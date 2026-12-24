@@ -20,12 +20,30 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** Close a freshly-created fd and remove its path only if it still names that exact inode. */
+function closeAndUnlinkFresh(fd: number, path: string): void {
+  let identity: { dev: number; ino: number } | undefined;
+  try {
+    const st = fs.fstatSync(fd);
+    identity = { dev: st.dev, ino: st.ino };
+  } catch {}
+  try {
+    fs.closeSync(fd);
+  } finally {
+    if (identity) {
+      try {
+        const st = fs.lstatSync(path);
+        if (st.dev === identity.dev && st.ino === identity.ino) fs.unlinkSync(path);
+      } catch {}
+    }
+  }
+}
+
 /** Open the arena without following symlinks; reuse only a regular file owned by this uid, with mode 0600. */
 function openArena(path: string, size?: number): { fd: number; fresh: boolean } {
+  let fd: number;
   try {
-    const fd = fs.openSync(path, C.O_RDWR | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
-    if (size !== undefined) fs.ftruncateSync(fd, size);
-    return { fd, fresh: true };
+    fd = fs.openSync(path, C.O_RDWR | C.O_CREAT | C.O_EXCL | NOFOLLOW, 0o600);
   } catch (e: any) {
     if (e?.code !== "EEXIST" || size === undefined) throw e;
     const st = fs.lstatSync(path);
@@ -33,31 +51,41 @@ function openArena(path: string, size?: number): { fd: number; fresh: boolean } 
     if (!st.isFile() || (me !== null && st.uid !== me)) {
       throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
     }
-    const fd = fs.openSync(path, C.O_RDWR | NOFOLLOW);
-    const fst = fs.fstatSync(fd);
-    if (!fst.isFile() || (me !== null && fst.uid !== me)) {
-      fs.closeSync(fd);
-      throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
-    }
-    // Offset 32..36 stores the creator pid, written last during initialization. A fixed RPC_SHM
-    // path may be reused after a crash, but never while its creator is still alive.
-    const hdr = Buffer.alloc(36);
-    let got = 0;
-    while (got < hdr.length) {
-      const n = fs.readSync(fd, hdr, got, hdr.length - got, got);
-      if (n === 0) break;
-      got += n;
-    }
-    if (got === hdr.length && hdr.toString("ascii", 0, 4) === "RSHM" && hdr.readUInt32LE(4) === 1) {
-      const owner = hdr.readUInt32LE(32);
-      if (owner > 0 && pidAlive(owner)) {
-        fs.closeSync(fd);
-        throw new Error(`shm arena at ${path} is in use by pid ${owner}`);
+    fd = fs.openSync(path, C.O_RDWR | NOFOLLOW);
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile() || (me !== null && fst.uid !== me)) {
+        throw new Error(`refusing to reuse shm file not owned by this user: ${path}`);
       }
+      // Offset 32..36 stores the creator pid, written last during initialization. A fixed RPC_SHM
+      // path may be reused after a crash, but never while its creator is still alive.
+      const hdr = Buffer.alloc(36);
+      let got = 0;
+      while (got < hdr.length) {
+        const n = fs.readSync(fd, hdr, got, hdr.length - got, got);
+        if (n === 0) break;
+        got += n;
+      }
+      if (got === hdr.length && hdr.toString("ascii", 0, 4) === "RSHM" && hdr.readUInt32LE(4) === 1) {
+        const owner = hdr.readUInt32LE(32);
+        if (owner > 0 && pidAlive(owner)) {
+          throw new Error(`shm arena at ${path} is in use by pid ${owner}`);
+        }
+      }
+      fs.fchmodSync(fd, 0o600);
+      fs.ftruncateSync(fd, size);
+      return { fd, fresh: false };
+    } catch (e) {
+      try { fs.closeSync(fd); } catch {}
+      throw e;
     }
-    fs.fchmodSync(fd, 0o600);
-    fs.ftruncateSync(fd, size);
-    return { fd, fresh: false };
+  }
+  try {
+    if (size !== undefined) fs.ftruncateSync(fd, size);
+    return { fd, fresh: true };
+  } catch (e) {
+    try { closeAndUnlinkFresh(fd, path); } catch {}
+    throw e;
   }
 }
 const roundUp = (n: number, to: number) => Math.ceil(n / to) * to;
@@ -146,15 +174,20 @@ export class ShmArena {
     hdr.writeUInt32LE(aLen, 28);
     // Written last: an existing arena with a live creator pid must never be reinitialized.
     hdr.writeUInt32LE(process.pid >>> 0, 32);
-    const { fd } = openArena(path, size);
+    const { fd, fresh } = openArena(path, size);
     let map: Uint8Array;
+    let initialized = false;
     try {
       fs.writeSync(fd, hdr, 0, hdr.length, 0);
       map = (Bun as any).mmap(fdAlias(fd), { shared: true }) as Uint8Array;
+      if (map.byteLength < size) throw new Error("bad shm region layout");
+      initialized = true;
     } finally {
-      fs.closeSync(fd);
+      // A failed first initialization must not leave a path that looks like a reusable arena.
+      // Never unlink a pre-existing or replaced file: it may belong to another process or contain user data.
+      if (!initialized && fresh) closeAndUnlinkFresh(fd, path);
+      else fs.closeSync(fd);
     }
-    if (map.byteLength < size) throw new Error("bad shm region layout");
     return new ShmArena(map, slotSize, count, aOff, bOff);
   }
 

@@ -348,11 +348,6 @@ impl Peer {
     /// Register a method. params/ret serve only startup signature checks with the peer; runtime encoding is self-describing.
     /// Must be called before `start()` (HI), otherwise the peer never learns the name and calls fail.
     pub fn register(&self, name: &str, params: &str, ret: &str, handler: Handler) -> Result<(), RpcErr> {
-        if self.hi_sent.load(Ordering::Acquire) {
-            return Err(RpcErr::msg(format!(
-                "cannot register `{name}` after HI; declare parent methods in start_with_setup before HI"
-            )));
-        }
         // HI length fields are u16 and the method-name budget is 4096 bytes (see design section 4).
         if name.is_empty() || name.len() > 4096 {
             return Err(RpcErr::msg(format!(
@@ -360,13 +355,13 @@ impl Peer {
                 name.len()
             )));
         }
-        if params.len() > 4096 || ret.len() > 4096 {
-            return Err(RpcErr::msg("method signature too long (max 4096 bytes)"));
+        if params.len() > 4096 || ret.len() != 1 {
+            return Err(RpcErr::msg("method signature too long or return signature is not one byte"));
         }
         if !params.bytes().all(|c| matches!(c, b's' | b'y' | b'n' | b'b' | b'z')) {
             return Err(RpcErr::msg(format!("invalid param signature `{params}`")));
         }
-        if !ret.bytes().all(|c| matches!(c, b's' | b'j' | b'b' | b'v')) {
+        if !matches!(ret.as_bytes()[0], b's' | b'j' | b'b' | b'v') {
             return Err(RpcErr::msg(format!("invalid return signature `{ret}`")));
         }
         let sig = crate::wire::SigEntry {
@@ -374,10 +369,18 @@ impl Peer {
             params: params.to_owned(),
             ret: ret.to_owned(),
         };
-        self.local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_owned(), LocalMethod { sig, handler });
+        // The same lock guards `hi_sent` transition in start(), so a registration cannot slip
+        // between the HI snapshot and the flag flip and then be silently omitted from the wire.
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        if self.hi_sent.load(Ordering::Acquire) {
+            return Err(RpcErr::msg(format!(
+                "cannot register `{name}` after HI; declare parent methods in start_with_setup before HI"
+            )));
+        }
+        if local.contains_key(name) {
+            return Err(RpcErr::msg(format!("duplicate local method: `{name}`")));
+        }
+        local.insert(name.to_owned(), LocalMethod { sig, handler });
         Ok(())
     }
 
@@ -435,6 +438,12 @@ impl Peer {
             .readonly_globals
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Re-check under the same lock start() uses to freeze the HI payload.
+        if self.hi_sent.load(Ordering::Acquire) {
+            return Err(RpcErr::msg(format!(
+                "cannot set readonly global `{name}` after HI; pass it in start_with_setup or BridgeConfig"
+            )));
+        }
         if globals.iter().any(|g| g.name == name) {
             return Err(RpcErr::msg(format!("duplicate readonly global: `{name}`")));
         }
@@ -490,11 +499,27 @@ impl Peer {
 
     /// Send HI: once by the parent after spawn, once by the child before its read loop
     pub fn start(&self) {
-        let table = self.local_table();
-        let globals = self.readonly_globals();
+        // Freeze registrations and readonly globals atomically with the HI snapshot. Holding both
+        // locks in a fixed order makes register()/set_readonly_global() racing with start() either
+        // join the frame or fail explicitly; neither can succeed and then be silently omitted.
+        let (table, globals) = {
+            let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+            let globals_guard = self.readonly_globals.lock().unwrap_or_else(|e| e.into_inner());
+            if self.hi_sent.swap(true, Ordering::AcqRel) {
+                drop(globals_guard);
+                drop(local);
+                self.shutdown("HI already sent");
+                return;
+            }
+            let mut table: Vec<crate::wire::SigEntry> = local
+                .values()
+                .map(|m| m.sig.clone())
+                .collect();
+            table.sort_by(|a, b| crate::methods::cmp_js_str(&a.name, &b.name));
+            (table, globals_guard.clone())
+        };
         match crate::wire::build_hi_with_globals(&table, &globals) {
             Ok(frame) => {
-                self.hi_sent.store(true, Ordering::Release);
                 if self.tx.try_send(frame).is_err() {
                     self.shutdown("cannot enqueue HI frame: outgoing queue full");
                 }
@@ -531,6 +556,17 @@ impl Peer {
     /// Peer method table received: build the union and verify signatures
     fn on_hi(&self, peer: Vec<crate::wire::SigEntry>) {
         let mine = self.local_table();
+        let mut peer_names = std::collections::HashSet::with_capacity(peer.len());
+        if peer.iter().any(|e| !wire::valid_sig_entry(e) || !peer_names.insert(&e.name)) {
+            self.shutdown("invalid or duplicate method in peer HI");
+            return;
+        }
+        // Cross-side duplicates are rejected below; after that the union size is exactly the sum.
+        // Never let build_index truncate a too-large union into a seemingly successful negotiation.
+        if mine.len() + peer.len() > u16::MAX as usize {
+            self.shutdown("too many methods for u16 mi");
+            return;
+        }
         // Hard rule: a method name belongs to exactly one side. A duplicate means ambiguous ownership, so fail the link.
         if let Some(dup) = mine.iter().find(|m| peer.iter().any(|e| e.name == m.name)) {
             self.shutdown(&format!(
@@ -540,10 +576,6 @@ impl Peer {
             return;
         }
         let (table, idx) = crate::methods::build_index(&mine, &peer);
-        if table.len() > u16::MAX as usize {
-            self.shutdown("too many methods for u16 mi");
-            return;
-        }
         *self.table.lock().unwrap_or_else(|e| e.into_inner()) = table;
         *self.idx.lock().unwrap_or_else(|e| e.into_inner()) = idx;
         let _ = self.ready.send(1);
@@ -970,8 +1002,8 @@ impl Peer {
         let n = h.nargs as usize;
         let vals = wire::HEAD;
         let types_at = vals + 8 * n;
-        if body.len() < types_at + n {
-            return Err(RpcErr::msg("short args"));
+        if body.len() != types_at + n {
+            return Err(RpcErr::msg("args frame length mismatch"));
         }
         let types = &body[types_at..types_at + n];
         // Claim every shm slot in this frame up front: if any argument fails to decode,
@@ -1123,6 +1155,34 @@ impl Peer {
         self.release_res_slot(r);
     }
 
+    /// Run a user handler without letting a panic strand the request's shared-memory slots.
+    /// The panic is converted into an ordinary RPC error, so the caller gets a response instead
+    /// of waiting for its timeout and the peer's slots are ACKed by the normal finally path.
+    async fn run_handler(
+        handler: Handler,
+        params: Value,
+        peer: Arc<Peer>,
+    ) -> Result<Out, RpcErr> {
+        let mut fut: Option<Fut> = None;
+        let mut handler = Some(handler);
+        let mut params = Some(params);
+        let mut peer = Some(peer);
+        std::future::poll_fn(move |cx| {
+            let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if fut.is_none() {
+                    fut = Some(handler.take().unwrap()(params.take().unwrap(), peer.take().unwrap()));
+                }
+                fut.as_mut().unwrap().as_mut().poll(cx)
+            }));
+            match polled {
+                Ok(std::task::Poll::Ready(result)) => std::task::Poll::Ready(result),
+                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                Err(_) => std::task::Poll::Ready(Err(RpcErr::msg("handler panicked"))),
+            }
+        })
+        .await
+    }
+
     async fn on_request(
         self: Arc<Self>,
         id: u32,
@@ -1137,7 +1197,7 @@ impl Peer {
             .get(&method)
             .map(|m| m.handler.clone());
         let result = match handler {
-            Some(h) => h(params, self.clone()).await,
+            Some(h) => Self::run_handler(h, params, self.clone()).await,
             None => Err(RpcErr::method_not_found(&method)),
         };
         self.free_slots_blocking(&deferred); // handler returned, byte views are no longer referenced
@@ -1152,7 +1212,7 @@ impl Peer {
             .get(&method)
             .map(|m| m.handler.clone());
         if let Some(h) = h {
-            let _ = h(params, self.clone()).await;
+            let _ = Self::run_handler(h, params, self.clone()).await;
         }
         self.free_slots_blocking(&deferred);
     }

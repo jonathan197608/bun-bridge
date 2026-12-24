@@ -234,14 +234,11 @@ impl Build {
         for p in &art.entries {
             println!("cargo:rerun-if-changed={}", p.display());
         }
-        // Imports outside the entry directory also affect awaitify and internal-export resolution
-        let canon: Vec<PathBuf> = art.entries.iter().map(|p| canon(p)).collect();
-        if let Ok(refs) = imports::referenced(&canon) {
-            let mut seen: std::collections::HashSet<PathBuf> = canon.into_iter().collect();
-            for (p, _) in refs {
-                if seen.insert(p.clone()) {
-                    println!("cargo:rerun-if-changed={}", p.display());
-                }
+        // External imports also affect readonly-global write scanning; watch the full transitive
+        // runtime source closure so an out-of-tree edit cannot leave a stale GLOBAL_WRITES list.
+        if let Ok(deps) = imports::dependency_files(&art.entries) {
+            for p in deps {
+                println!("cargo:rerun-if-changed={}", p.display());
             }
         }
         println!("cargo:rerun-if-changed={}", art.entry_ts.display());
@@ -293,14 +290,14 @@ impl Build {
         write_runtime(&out)?;
 
         // 2. Which exports are internal (imported by another file), then scan
-        let canon: Vec<PathBuf> = files
+        let canon_files: Vec<PathBuf> = files
             .iter()
             .map(|(e, _)| canon(e))
             .collect();
         let internals = if self.expose_internal {
             std::collections::HashSet::new()
         } else {
-            imports::referenced(&canon).map_err(Error::Parse)?
+            imports::referenced(&canon_files).map_err(Error::Parse)?
         };
 
         let mut all: Vec<(usize, FnSig)> = Vec::new();
@@ -332,7 +329,7 @@ impl Build {
                     }
                 }
                 // An export another file imports is a helper, not bridge surface
-                if imports::is_internal(&internals, &canon[idx], &f.orig) {
+                if imports::is_internal(&internals, &canon_files[idx], &f.orig) {
                     hidden.push(f.name);
                     continue;
                 }
@@ -380,14 +377,19 @@ impl Build {
             .iter()
             .map(|(e, _)| std::fs::read_to_string(e).map_err(Error::Io))
             .collect::<Result<_, _>>()?;
-        // Static check: every free-global write in the child's sources, matched against the
-        // parent's read-only globals at HI time to fail closed on reassignment.
-        let mut global_writes = globals::global_writes(&entries_abs, &sources).map_err(Error::Parse)?;
+        // Static check: every free-global write in the child's full runtime source closure,
+        // including out-of-tree imports, matched against the parent's readonly globals at HI time.
+        let global_paths = imports::dependency_files(&entries_abs).map_err(Error::Parse)?;
+        let global_sources: Vec<String> = global_paths
+            .iter()
+            .map(|p| std::fs::read_to_string(p).map_err(Error::Io))
+            .collect::<Result<_, _>>()?;
+        let mut global_writes =
+            globals::global_writes(&global_paths, &global_sources).map_err(Error::Parse)?;
         // Keep generated diagnostics relative so no build-machine paths end up in the child binary.
+        let global_base = canon(&files[0].1);
         for w in &mut global_writes {
-            if let Ok(rel) = Path::new(&w.file).strip_prefix(&files[0].1) {
-                w.file = rel.to_string_lossy().replace('\\', "/");
-            }
+            w.file = relative_display_path(Path::new(&w.file), &global_base);
         }
         let entry_files = if host_calls.is_empty() {
             entries_abs.clone()
@@ -630,6 +632,26 @@ fn canon(p: &Path) -> PathBuf {
         .unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Render `path` relative to `base` for generated diagnostics; never embed an absolute build path.
+fn relative_display_path(path: &Path, base: &Path) -> String {
+    let path_parts: Vec<_> = path.components().collect();
+    let base_parts: Vec<_> = base.components().collect();
+    let common = path_parts
+        .iter()
+        .zip(&base_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..base_parts.len() {
+        rel.push("..");
+    }
+    for part in &path_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    let rendered = rel.to_string_lossy().replace('\\', "/");
+    if rendered.is_empty() { ".".into() } else { rendered }
+}
+
 /// Project root: the base for the entry directory and for method prefixes
 fn manifest_root() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
@@ -753,6 +775,33 @@ mod tests {
         assert!(d.join("src/generated/src/a.ts").exists());
         assert!(d.join("src/generated/src/entry.ts").exists());
         assert!(!d.join("src/generated/src/generated").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn readonly_global_writes_include_external_imports() {
+        let d = std::env::temp_dir().join(format!("bb-global-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("shared")).unwrap();
+        std::fs::write(d.join("shared/h.ts"), "CONFIG = 1;\n").unwrap();
+        std::fs::write(
+            d.join("src/a.ts"),
+            "import \"../shared/h\";\nexport function f(): number { return 1; }\n",
+        )
+        .unwrap();
+        let out = d.join("out");
+        Build::new(d.join("src"))
+            .out_dir(&out)
+            .generate_only()
+            .unwrap();
+        let entry = std::fs::read_to_string(out.join("entry.ts")).unwrap();
+        assert!(entry.contains("name: \"CONFIG\""), "external write missing: {entry}");
+        // Generated imports intentionally use absolute paths for files outside the entry tree;
+        // only diagnostics must remain relative so they do not expose the build machine layout.
+        let writes = entry.lines().find(|line| line.contains("const GLOBAL_WRITES")).unwrap();
+        assert!(writes.contains("file: \"../shared/h.ts\""), "diagnostic must stay relative: {writes}");
+        assert!(!writes.contains(&d.to_string_lossy().to_string()), "build path leaked in diagnostic: {writes}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

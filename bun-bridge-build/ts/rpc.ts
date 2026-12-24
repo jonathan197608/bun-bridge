@@ -25,6 +25,7 @@ import {
   readHi,
   readRes,
   validGlobalName,
+  validSigEntry,
   type HiPayload,
   type ReadonlyGlobal,
   type SigEntry,
@@ -158,8 +159,11 @@ export class RpcEndpoint {
     if (this.started) {
       throw new RpcError(`cannot register \`${name}\` after HI; declare all methods before start()`);
     }
+    const sig = { name, params, ret };
+    if (!validSigEntry(sig)) throw new RpcError(`invalid method signature: ${name} ${params} ${ret}`);
+    if (this.sigs.has(name)) throw new RpcError(`duplicate local method: ${name}`);
     this.local.set(name, fn);
-    this.sigs.set(name, { name, params, ret });
+    this.sigs.set(name, sig);
   }
 
   /** Locally declared method table (the HI frame payload) */
@@ -266,6 +270,11 @@ export class RpcEndpoint {
       this.close(new RpcError(`duplicate method: ${dup.name} implemented on both sides`));
       return;
     }
+    // Cross-side duplicates are rejected above; never silently truncate a larger union.
+    if (mine.length + peer.length > 0xffff) {
+      this.close(new RpcError("too many methods for u16 mi"));
+      return;
+    }
     try {
       this.installReadonlyGlobals(globals);
     } catch (e: any) {
@@ -364,8 +373,8 @@ export class RpcEndpoint {
     const n = h.nargs;
     const valsOff = HEAD;
     const typesOff = valsOff + 8 * n;
-    if (body.byteLength < typesOff + n) {
-      this.close(new RpcError("short frame"));
+    if (body.byteLength !== typesOff + n) {
+      this.close(new RpcError("args frame length mismatch"));
       return;
     }
     const types = body.subarray(typesOff, typesOff + n);
@@ -431,9 +440,15 @@ export class RpcEndpoint {
           p[i] = view; // zero-copy view, valid for the duration of the handler
           break;
         }
-        case AT.N:
-          p[i] = dv.getFloat64(off, true);
+        case AT.N: {
+          const value = dv.getFloat64(off, true);
+          if (!Number.isFinite(value)) {
+            fail(`non-finite number ${value}`);
+            return;
+          }
+          p[i] = value;
           break;
+        }
         case AT.B:
           p[i] = dv.getUint32(off, true) !== 0;
           break;
@@ -847,7 +862,12 @@ export class RpcEndpoint {
       blob = rv.bytes;
     } else if (rv !== null && rv !== undefined) {
       rkind = RT.J;
-      const text = JSON.stringify(rv);
+      const text = JSON.stringify(rv, (_key, value) => {
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new RpcError("bad response: non-finite number");
+        }
+        return value;
+      });
       if (text === undefined) throw new RpcError("bad response: value is not JSON-serializable");
       blob = text;
     }
@@ -891,8 +911,20 @@ export class RpcEndpoint {
             out.set(b, o);
             o += b.length;
           }
-          const w = this.sink.write(out);
-          if (isThenable(w)) await w; // Bun's FileSink returns a Promise
+          let written = 0;
+          while (written < out.length) {
+            const w = this.sink.write(out.subarray(written));
+            const n = isThenable(w) ? await w : w; // Bun's FileSink returns a Promise<number>
+            if (n === undefined) {
+              written = out.length; // void means the sink consumed the whole slice
+            } else {
+              if (!Number.isInteger(n) || n < 0 || n > out.length - written) {
+                throw new Error(`sink wrote invalid byte count: ${n}`);
+              }
+              if (n === 0) throw new Error("sink made no write progress");
+              written += n;
+            }
+          }
           const f = this.sink.flush?.();
           if (isThenable(f)) await f;
         }

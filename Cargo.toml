@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.5.1"
 edition = "2021"
-rust-version = "1.79"
+rust-version = "1.97"
 license = "MIT"
 repository = "https://github.com/jonathan197608/bun-bridge"
 homepage = "https://github.com/jonathan197608/bun-bridge"

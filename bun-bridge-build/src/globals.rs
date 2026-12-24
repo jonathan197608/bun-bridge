@@ -333,6 +333,22 @@ const CONFIG2 = CONFIG.toUpperCase();
     }
 
     #[test]
+    fn detects_ambient_global_writes() {
+        let src = r#"
+declare global { var CONFIG: string; }
+CONFIG = "x";
+"#;
+        let names = write_names(src);
+        assert!(names.contains(&"CONFIG".to_string()), "missing CONFIG in {names:?}");
+    }
+
+    #[test]
+    fn detects_optional_member_delete() {
+        let names = write_names("delete globalThis?.CONFIG;");
+        assert!(names.contains(&"CONFIG".to_string()), "missing CONFIG in {names:?}");
+    }
+
+    #[test]
     fn reports_source_location() {
         let src = "const a = 1;\nCONFIG = 2;\n";
         let w = global_writes(&[PathBuf::from("src/api.ts")], &[src.to_string()]).unwrap();

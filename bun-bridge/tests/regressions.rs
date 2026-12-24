@@ -383,6 +383,7 @@ fn reusing_live_shm_arena_is_refused() {
     assert_eq!(b.view(slot, 5).unwrap(), b"HELLO");
     let err = Shm::create(path, 1024, 4).err().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+    assert!(err.to_string().contains("in use by pid"));
     assert_eq!(b.view(slot, 5).unwrap(), b"HELLO", "live arena must not be truncated");
     drop(a);
     drop(b);
@@ -567,4 +568,120 @@ async fn shared_string_and_bytes_slot_is_acked_only_after_handler() {
     drop(shm);
     drop(peer_shm);
     let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn duplicate_local_registration_and_bad_ret_fail() {
+    let (peer, _rx) = Peer::new("rust-parent", 8, None, 1);
+    peer.register("m", "", "j", dummy_handler()).unwrap();
+    assert!(peer.register("m", "", "s", dummy_handler()).unwrap_err().message.contains("duplicate"));
+    assert!(peer.register("empty-ret", "", "", dummy_handler()).is_err());
+    assert!(peer.register("long-ret", "", "sv", dummy_handler()).is_err());
+}
+
+#[tokio::test]
+async fn second_start_fails_closed() {
+    let (peer, mut rx) = Peer::new("rust-parent", 8, None, 1);
+    peer.start();
+    assert_eq!(rx.try_recv().unwrap()[4], wire::KIND_HI);
+    peer.start();
+    assert!(rx.try_recv().is_err(), "a duplicate local HI must not be put on the wire");
+    assert!(peer.wait_ready().await.unwrap_err().message.contains("channel closed"));
+}
+
+#[tokio::test]
+async fn oversized_union_is_rejected_not_truncated() {
+    let (peer, _rx) = Peer::new("rust-parent", 8, None, 1);
+    peer.register("local", "", "v", dummy_handler()).unwrap();
+    let entries: Vec<wire::SigEntry> = (0..u16::MAX as usize)
+        .map(|i| wire::SigEntry { name: format!("m{i:05}"), params: String::new(), ret: "v".into() })
+        .collect();
+    let hi = wire::build_hi(&entries).unwrap();
+    peer.dispatch(hi[4..].to_vec());
+    let err = peer.wait_ready().await.unwrap_err();
+    assert!(err.message.contains("channel closed"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handler_panic_returns_error_and_acks_slots() {
+    let path = "/tmp/bb-regress-handler-panic.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 64, 4).unwrap());
+    let peer_shm = Arc::new(Shm::open(path).unwrap());
+    let (slot, _) = peer_shm.alloc_write(b"x").unwrap();
+    let (peer, mut rx) = Peer::new("server", 16, Some(shm.clone()), 2);
+    peer.register(
+        "m",
+        "y",
+        "v",
+        Arc::new(|_: serde_json::Value, _| -> bun_bridge::rpc::Fut { panic!("boom") }),
+    )
+    .unwrap();
+    peer.dispatch(wire::build_hi(&[]).unwrap()[4..].to_vec());
+    let mut vals = vec![0u8; 8];
+    vals[0..4].copy_from_slice(&slot.to_le_bytes());
+    vals[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let req = wire::build_call(wire::KIND_REQ, 0, 7, &[wire::AT_Y], &vals).unwrap();
+    peer.dispatch(req[4..].to_vec());
+
+    let mut error = false;
+    let mut acked = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && (!error || acked.is_empty()) {
+        let frame = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap();
+        if frame[4] == wire::KIND_RES {
+            let r = wire::parse_res(&frame[4..]).unwrap();
+            error = r.rkind == wire::RT_ERR && String::from_utf8_lossy(r.msg).contains("handler panicked");
+        } else if frame[4] == wire::KIND_ACK {
+            acked = wire::parse_ack(&frame[4..]);
+        }
+    }
+    assert!(error, "handler panic must become an RPC error");
+    assert_eq!(acked, vec![slot], "panic path must still ACK the request slot");
+    peer_shm.release(slot);
+    drop(peer);
+    drop(shm);
+    drop(peer_shm);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn args_frame_with_trailing_bytes_is_rejected() {
+    let (peer, mut rx) = Peer::new("server", 8, None, 2);
+    peer.dispatch(wire::build_hi(&[]).unwrap()[4..].to_vec());
+    let mut req = wire::build_call(wire::KIND_REQ, 0, 1, &[], &[]).unwrap();
+    req.push(0);
+    let len = (req.len() - 4) as u32;
+    req[..4].copy_from_slice(&len.to_le_bytes());
+    peer.dispatch(req[4..].to_vec());
+    let res = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    let r = wire::parse_res(&res[4..]).unwrap();
+    assert_eq!(r.rkind, wire::RT_ERR);
+    assert!(String::from_utf8_lossy(r.msg).contains("bad payload"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_panic_does_not_spawn_child() {
+    let script = "/tmp/bb-regress-setup-panic.sh";
+    let flag = "/tmp/bb-regress-setup-panic.flag";
+    let shm = "/tmp/bb-regress-setup-panic.shm";
+    let _ = std::fs::remove_file(flag);
+    let _ = std::fs::remove_file(shm);
+    std::fs::write(script, format!("#!/bin/sh\ntouch {flag}\n")).unwrap();
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = bun_bridge::BridgeConfig::default();
+    cfg.child = script.into();
+    cfg.shm_path = Some(shm.into());
+    cfg.shm_slot = 1024;
+    cfg.shm_count = 4;
+    let err = bun_bridge::Bridge::start_with_setup(cfg, |_| panic!("setup boom"))
+        .await
+        .err()
+        .expect("setup panic must be returned as an error");
+    assert!(err.to_string().contains("setup panicked"), "{err}");
+    assert!(!std::path::Path::new(flag).exists(), "child must not be spawned before setup succeeds");
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(shm);
 }

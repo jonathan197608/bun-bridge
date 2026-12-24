@@ -100,6 +100,18 @@ pub struct SigEntry {
     pub ret: String,
 }
 
+/// Validate a method-table entry both before sending HI and after receiving it.
+/// The wire is self-describing at runtime, but malformed names/signatures must never enter the
+/// negotiated union: they would make the two sides disagree about the method surface.
+pub fn valid_sig_entry(e: &SigEntry) -> bool {
+    !e.name.is_empty()
+        && e.name.len() <= 4096
+        && e.params.len() <= 4096
+        && e.params.bytes().all(|c| matches!(c, b's' | b'y' | b'n' | b'b' | b'z'))
+        && e.ret.len() == 1
+        && matches!(e.ret.as_bytes()[0], b's' | b'j' | b'b' | b'v')
+}
+
 /// HI: ship the whole local method table (names are short, so they are inlined rather than sent via the arena),
 /// plus optional read-only globals pushed one-way by the parent.
 /// Fails instead of silently truncating any u16 length field or the u16 entry count.
@@ -117,7 +129,20 @@ pub fn build_hi_with_globals(
     }
     let mut gparts: Vec<Vec<u8>> = Vec::with_capacity(globals.len());
     let mut gbytes = 0usize;
+    let mut global_names = std::collections::HashSet::with_capacity(globals.len());
+    let mut entry_names = std::collections::HashSet::with_capacity(entries.len());
+    for e in entries {
+        if !valid_sig_entry(e) {
+            return Err(format!("invalid HI method entry: {:?}", e.name));
+        }
+        if !entry_names.insert(&e.name) {
+            return Err(format!("duplicate method in HI: `{}`", e.name));
+        }
+    }
     for g in globals {
+        if !global_names.insert(&g.name) {
+            return Err(format!("duplicate readonly global: `{}`", g.name));
+        }
         if g.ro != GLOBAL_RO {
             return Err(format!("readonly global `{}` must set ro=1", g.name));
         }
@@ -205,6 +230,7 @@ pub fn parse_hi_with_globals(
     }
     let n = u16::from_le_bytes([body[HEAD], body[HEAD + 1]]) as usize;
     let mut out = Vec::with_capacity(n);
+    let mut names = std::collections::HashSet::with_capacity(n);
     let mut o = HEAD + 2;
     let take = |o: &mut usize| -> Option<String> {
         let l = u16::from_le_bytes([*body.get(*o)?, *body.get(*o + 1)?]) as usize;
@@ -217,7 +243,11 @@ pub fn parse_hi_with_globals(
         let name = take(&mut o)?;
         let params = take(&mut o)?;
         let ret = take(&mut o)?;
-        out.push(SigEntry { name, params, ret });
+        let entry = SigEntry { name, params, ret };
+        if !valid_sig_entry(&entry) || !names.insert(entry.name.clone()) {
+            return None;
+        }
+        out.push(entry);
     }
     let globals = if has_globals {
         if o + 2 > body.len() {
@@ -230,9 +260,10 @@ pub fn parse_hi_with_globals(
         }
         let mut g = Vec::with_capacity(gn);
         let mut total = 0usize;
+        let mut global_names = std::collections::HashSet::with_capacity(gn);
         for _ in 0..gn {
             let name = take(&mut o)?;
-            if !valid_global_name(&name) {
+            if !valid_global_name(&name) || !global_names.insert(name.clone()) {
                 return None;
             }
             let ro = *body.get(o)?;
@@ -431,6 +462,39 @@ mod tests {
         assert!(parse_hi(body).is_none());
         let back = parse_hi_with_globals(body, true).unwrap();
         assert_eq!(back, (entries, globals));
+    }
+
+    #[test]
+    fn hi_rejects_invalid_or_duplicate_method_entries() {
+        let bad = SigEntry { name: "a".into(), params: "".into(), ret: "sv".into() };
+        assert!(build_hi(&[bad]).is_err());
+        assert!(build_hi(&[sig("a"), sig("a")]).is_err());
+
+        let frame = build_hi(&[sig("a")]).unwrap();
+        let mut body = frame[4..].to_vec();
+        // count(2) + nlen(2) + name(1) + plen(2) + params(2) + rlen(2) -> ret byte
+        body[HEAD + 2 + 2 + 1 + 2 + 2 + 2] = b'x';
+        assert!(parse_hi(&body).is_none());
+    }
+
+    #[test]
+    fn hi_rejects_duplicate_globals_on_build_and_parse() {
+        let globals = vec![g("X", serde_json::json!(1)), g("X", serde_json::json!(2))];
+        assert!(build_hi_with_globals(&[], &globals).is_err());
+
+        let mut body = vec![0u8; HEAD];
+        body[0] = KIND_HI;
+        body[9] = HI_FLAG_GLOBALS;
+        body.extend_from_slice(&0u16.to_le_bytes()); // no methods
+        body.extend_from_slice(&2u16.to_le_bytes()); // two globals
+        for _ in 0..2 {
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.push(b'X');
+            body.push(GLOBAL_RO);
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.push(b'1');
+        }
+        assert!(parse_hi_with_globals(&body, true).is_none());
     }
 
     #[test]

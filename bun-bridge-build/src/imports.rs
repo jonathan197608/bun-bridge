@@ -105,6 +105,39 @@ pub fn referenced(files: &[PathBuf]) -> Result<HashSet<(PathBuf, String)>, Strin
     Ok(out)
 }
 
+/// All runtime source files reachable from `files` through static relative/absolute imports and
+/// re-exports. Used by checks that must see the whole child program (for example readonly-global
+/// write scanning), not only the files under the entry directory. Cycles are visited once.
+pub fn dependency_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    use std::collections::VecDeque;
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    for f in files {
+        let p = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        if seen.insert(p.clone()) {
+            queue.push_back(p);
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(file) = queue.pop_front() {
+        let src = std::fs::read_to_string(&file)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        for (spec, _, _) in specifiers_with_spans(&file, &src)? {
+            let Some(target) = resolve(&file, &spec) else { continue };
+            let ext = target.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("ts" | "js")) || target.to_string_lossy().ends_with(".d.ts") {
+                continue;
+            }
+            if seen.insert(target.clone()) {
+                queue.push_back(target);
+            }
+        }
+        out.push(file);
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// `export * as ns from "./m"` declarations of one file: (exported name, resolved module)
 fn export_namespace_stars(path: &Path, src: &str) -> Result<Vec<(String, PathBuf)>, String> {
     let alloc = Allocator::default();

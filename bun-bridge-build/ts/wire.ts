@@ -159,6 +159,27 @@ export interface SigEntry {
   ret: string;
 }
 
+const sigEnc = new TextEncoder();
+const sigDec = new TextDecoder("utf-8", { fatal: true });
+/** Validate a method-table entry both before sending HI and after receiving it. */
+export function validSigEntry(e: SigEntry): boolean {
+  let bytes: Uint8Array;
+  try {
+    bytes = sigEnc.encode(e.name);
+    // Rust strings cannot contain lone surrogates; reject them instead of sending U+FFFD
+    // and negotiating a different method name on the two sides.
+    if (sigDec.decode(bytes) !== e.name) return false;
+  } catch {
+    return false;
+  }
+  const n = bytes.length;
+  return (
+    n > 0 && n <= 4096 &&
+    e.params.length <= 4096 && /^[synbz]*$/.test(e.params) &&
+    e.ret.length === 1 && /^[sjbv]$/.test(e.ret)
+  );
+}
+
 /** One read-only global variable pushed by the parent during HI negotiation. */
 export interface ReadonlyGlobal {
   name: string;
@@ -202,8 +223,12 @@ export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
   const gparts: Uint8Array[] = [];
+  const entryNames = new Set<string>();
   let total = 4 + HEAD + 2;
   for (const e of entries) {
+    if (!validSigEntry(e)) throw new Error(`invalid HI method entry: ${e.name}`);
+    if (entryNames.has(e.name)) throw new Error(`duplicate method in HI: ${e.name}`);
+    entryNames.add(e.name);
     const n = enc.encode(e.name);
     const p = enc.encode(e.params);
     const r = enc.encode(e.ret);
@@ -223,7 +248,10 @@ export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint
     total += item.length;
   }
   let gtotal = 0;
+  const globalNames = new Set<string>();
   for (const g of globals) {
+    if (globalNames.has(g.name)) throw new Error(`duplicate readonly global: \`${g.name}\``);
+    globalNames.add(g.name);
     if (g.ro !== GLOBAL_RO) throw new Error(`readonly global \`${g.name}\` must set ro=1`);
     if (!validGlobalName(g.name)) throw new Error(`invalid readonly global name: \`${g.name}\``);
     const n = enc.encode(g.name);
@@ -281,6 +309,7 @@ export function readHi(body: Uint8Array): HiPayload {
   const dec = new TextDecoder("utf-8", { fatal: true });
   const entries: SigEntry[] = [];
   const globals: ReadonlyGlobal[] = [];
+  const entryNames = new Set<string>();
   let o = HEAD + 2;
   const take = (): string => {
     if (o + 2 > body.byteLength) throw new Error("truncated hi frame");
@@ -292,7 +321,11 @@ export function readHi(body: Uint8Array): HiPayload {
     return s;
   };
   for (let i = 0; i < n; i++) {
-    entries.push({ name: take(), params: take(), ret: take() });
+    const entry = { name: take(), params: take(), ret: take() };
+    if (!validSigEntry(entry)) throw new Error(`invalid method entry: ${entry.name}`);
+    if (entryNames.has(entry.name)) throw new Error(`duplicate method in HI: ${entry.name}`);
+    entryNames.add(entry.name);
+    entries.push(entry);
   }
   if (hasGlobals) {
     if (o + 2 > body.byteLength) throw new Error("truncated hi frame");
@@ -300,9 +333,12 @@ export function readHi(body: Uint8Array): HiPayload {
     o += 2;
     if (gn > MAX_GLOBALS) throw new Error("too many readonly globals for HI");
     let gtotal = 0;
+    const globalNames = new Set<string>();
     for (let i = 0; i < gn; i++) {
       const name = take();
       if (!validGlobalName(name)) throw new Error(`invalid readonly global name: \`${name}\``);
+      if (globalNames.has(name)) throw new Error(`duplicate readonly global: \`${name}\``);
+      globalNames.add(name);
       if (o + 1 + 4 > body.byteLength) throw new Error("truncated hi frame");
       const ro = body[o++];
       if (ro !== GLOBAL_RO) throw new Error(`readonly global \`${name}\` is not marked read-only`);

@@ -229,6 +229,17 @@ impl Bridge {
             }
         }
 
+        // Parent methods must be registered before HI. Run setup before spawn so a panicking
+        // setup closure cannot leave a live child or a freshly-created arena behind.
+        if let Some(f) = setup {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&peer))).is_err() {
+                if !user_shm {
+                    let _ = std::fs::remove_file(&shm_path);
+                }
+                return Err(BridgeError::Handshake("parent setup panicked".into()));
+            }
+        }
+
         // 2. Spawn: fd0/fd1 belong to the protocol, stderr is left for logs
         let mut cmd = Command::new(&cfg.child);
         cmd.args(&cfg.args)
@@ -252,7 +263,7 @@ impl Bridge {
             cmd.env_remove("RPC_SHM_JOIN");
         }
         #[cfg(target_os = "linux")]
-        #[allow(unused_unsafe)] // `pre_exec` was safe before Rust 1.84; MSRV is 1.79
+        #[allow(unused_unsafe)] // newer toolchains infer the enclosing `pre_exec` unsafe context
         {
             use std::os::unix::process::CommandExt;
             let ppid = unsafe { libc::getpid() };
@@ -283,10 +294,6 @@ impl Bridge {
         let child_in = child.stdin.take().expect("stdin piped");
 
         // 3. Endpoint: parent ids start at 1 (odd), child ids start at 2 (even)
-        // Parent methods must be registered before HI, otherwise they miss the negotiation table
-        if let Some(f) = setup {
-            f(&peer);
-        }
         let writer_stop = Arc::new(Notify::new());
         let writer = io_blocking::spawn_writer(peer.clone(), child_in, out_rx, writer_stop.clone());
         let reader = io_blocking::spawn_reader(peer.clone(), child_out);
