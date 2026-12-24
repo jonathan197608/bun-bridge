@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::io_blocking;
 use crate::rpc::{Handler, Out, Peer, RpcErr};
-use crate::shm::Shm;
+use crate::shm::{self, Shm};
 
 /// Startup options. Every field has an env-var fallback; typical code only calls `Bridge::start()`.
 #[derive(Debug, Clone)]
@@ -142,6 +142,8 @@ pub struct Bridge {
     shm_path: Option<PathBuf>,
     /// Only the default, library-generated arena is unlinked on drop; a caller-supplied path may be shared.
     owns_shm: bool,
+    /// Identity of the arena file created by us, so drop never unlinks a replaced path.
+    shm_ident: Option<(u64, u64)>,
     writer_stop: Arc<Notify>,
     _reader: Option<std::thread::JoinHandle<()>>,
     _writer: Option<std::thread::JoinHandle<()>>,
@@ -202,17 +204,25 @@ impl Bridge {
         if let Some(dir) = shm_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Only a file we actually created may be unlinked on any failure path; `Shm::create`
+        // removes its own fresh file on failure and never deletes a pre-existing or replaced path.
+        let mut shm_ident = None;
         let shm = match Shm::create(shm_path.to_string_lossy().as_ref(), cfg.shm_slot, cfg.shm_count) {
-            Ok(s) => Some(Arc::new(s)),
+            Ok(s) => {
+                shm_ident = s.fresh_identity();
+                Some(Arc::new(s))
+            }
             Err(e) => {
                 eprintln!(
                     "[bun-bridge] shm unavailable at {}: {e} (strings and bytes cannot be transferred)",
                     shm_path.display()
                 );
-                if !user_shm {
-                    let _ = std::fs::remove_file(&shm_path);
-                }
                 None
+            }
+        };
+        let cleanup_owned = |path: &Path| {
+            if !user_shm {
+                shm::remove_fresh(path, shm_ident);
             }
         };
 
@@ -222,9 +232,7 @@ impl Bridge {
         peer.set_default_timeout(cfg.timeout);
         for (name, value) in &cfg.readonly_globals {
             if let Err(e) = peer.set_readonly_global(name.clone(), value.clone()) {
-                if !user_shm {
-                    let _ = std::fs::remove_file(&shm_path);
-                }
+                cleanup_owned(&shm_path);
                 return Err(BridgeError::Handshake(e.message));
             }
         }
@@ -233,9 +241,7 @@ impl Bridge {
         // setup closure cannot leave a live child or a freshly-created arena behind.
         if let Some(f) = setup {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&peer))).is_err() {
-                if !user_shm {
-                    let _ = std::fs::remove_file(&shm_path);
-                }
+                cleanup_owned(&shm_path);
                 return Err(BridgeError::Handshake("parent setup panicked".into()));
             }
         }
@@ -284,9 +290,7 @@ impl Bridge {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                if !user_shm {
-                    let _ = std::fs::remove_file(&shm_path);
-                }
+                cleanup_owned(&shm_path);
                 return Err(BridgeError::Spawn(e));
             }
         };
@@ -304,6 +308,7 @@ impl Bridge {
             child,
             shm_path: Some(shm_path),
             owns_shm: !user_shm,
+            shm_ident,
             writer_stop,
             _reader: Some(reader),
             _writer: Some(writer),
@@ -404,7 +409,7 @@ impl Drop for Bridge {
         }
         if self.owns_shm {
             if let Some(p) = self.shm_path.take() {
-                let _ = std::fs::remove_file(p);
+                shm::remove_fresh(&p, self.shm_ident);
             }
         }
     }

@@ -28,6 +28,8 @@ export const MAX_GLOBALS = 1024;
 export const MAX_GLOBAL_NAME = 256;
 export const MAX_GLOBAL_VALUE = 1 << 20;
 export const MAX_GLOBALS_TOTAL = 4 << 20;
+/** Max frame body (excluding the 4-byte length prefix); matches Rust's MAX_FRAME_BODY */
+export const MAX_FRAME_BODY = 64 << 20;
 /** Error message cap (UTF-8 bytes); longer text is truncated on a char boundary so a stray payload cannot bloat it */
 export const ERR_MSG_MAX = 512;
 
@@ -141,11 +143,12 @@ export function readRes(b: Uint8Array) {
   };
 }
 
-export function readAck(b: Uint8Array): Uint32Array {
-  if (b.byteLength < HEAD + 4) return new Uint32Array(0);
+/** Parse an ACK body; returns null on a truncated or trailing-byte frame (matching Rust's parse_ack). */
+export function readAck(b: Uint8Array): Uint32Array | null {
+  if (b.byteLength < HEAD + 4) return null;
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  const max = Math.floor((b.byteLength - (HEAD + 4)) / 4);
-  const n = Math.min(dv.getUint32(HEAD, true), max);
+  const n = dv.getUint32(HEAD, true);
+  if (b.byteLength !== HEAD + 4 + n * 4) return null;
   const arr = new Uint32Array(n);
   for (let i = 0; i < n; i++) arr[i] = dv.getUint32(HEAD + 4 + 4 * i, true);
   return arr;
@@ -238,6 +241,10 @@ export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint
     }
     // Length field is u16: CJK path names cost 3 bytes per char in UTF-8, which a u8 would silently truncate
     const item = new Uint8Array(6 + n.length + p.length + r.length);
+    // Bound the frame as it grows, matching Rust's build_hi_with_globals (no ~800 MiB allocation before failing).
+    if (total + item.length > MAX_FRAME_BODY) {
+      throw new Error(`HI frame too large (max ${MAX_FRAME_BODY} bytes)`);
+    }
     const iv = new DataView(item.buffer);
     iv.setUint16(0, n.length, true);
     item.set(n, 2);
@@ -277,6 +284,7 @@ export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint
     total += item.length;
   }
   if (globals.length) total += 2;
+  if (total - 4 > MAX_FRAME_BODY) throw new Error(`HI frame too large (max ${MAX_FRAME_BODY} bytes)`);
   const out = new Uint8Array(total);
   const dv = new DataView(out.buffer);
   dv.setUint32(0, total - 4, true);
@@ -364,30 +372,52 @@ export function readHi(body: Uint8Array): HiPayload {
   return { entries, globals };
 }
 
-/** Streaming frame decoder: feed chunks, get whole-frame bodies (4-byte length prefix stripped) */
+/** Streaming frame decoder: feed chunks, get whole-frame bodies (4-byte length prefix stripped).
+ *  Uses a growable ring-like buffer (amortized linear, never O(n^2) on fragmented frames) and
+ *  hands each completed frame an independent copy so zero-copy `AT.Y` views survive later frames. */
 export function makeDecoder(onFrame: (body: Uint8Array) => void) {
   let buf = new Uint8Array(0);
+  let start = 0;
+  let end = 0;
   return (chunk: Uint8Array) => {
-    if (buf.length === 0) {
-      buf = chunk.slice(); // copy, never retain a pooled upstream buffer
-    } else {
-      const next = new Uint8Array(buf.length + chunk.length);
-      next.set(buf, 0);
-      next.set(chunk, buf.length);
-      buf = next;
+    const needed = end - start + chunk.length;
+    if (needed > buf.length - start) {
+      // Compact pending bytes first; only reallocate when compaction is not enough.
+      if (start > 0) {
+        buf.copyWithin(0, start, end);
+        end -= start;
+        start = 0;
+      }
+      if (needed > buf.length) {
+        const cap = Math.max(4096, buf.length * 2, needed);
+        const next = new Uint8Array(cap);
+        next.set(buf.subarray(0, end), 0);
+        buf = next;
+      }
     }
-    let off = 0;
+    buf.set(chunk, end); // copy, never retain a pooled upstream buffer
+    end += chunk.length;
     for (;;) {
       // Validate the 4-byte length as soon as it exists, instead of buffering until 4+HEAD bytes
       // arrive: a truncated/invalid length prefix must fail closed immediately (matching Rust).
-      if (buf.length - off < 4) break;
-      const dv = new DataView(buf.buffer, buf.byteOffset + off);
+      if (end - start < 4) break;
+      const dv = new DataView(buf.buffer, buf.byteOffset + start, 4);
       const n = dv.getUint32(0, true);
-      if (n < HEAD || n > 64 * 1024 * 1024) throw new Error(`bad frame length: ${n}`);
-      if (buf.length - off - 4 < n) break;
-      onFrame(buf.subarray(off + 4, off + 4 + n));
-      off += 4 + n;
+      if (n < HEAD || n > MAX_FRAME_BODY) throw new Error(`bad frame length: ${n}`);
+      if (end - start - 4 < n) break;
+      // Independent copy: the handler may keep views into `body` (e.g. zero-copy byte args)
+      // across later chunks, while the decoder reuses `buf` for subsequent frames.
+      const body = buf.slice(start + 4, start + 4 + n);
+      start += 4 + n;
+      onFrame(body);
     }
-    if (off > 0) buf = buf.slice(off);
+    if (start === end) {
+      start = 0;
+      end = 0;
+    } else if (start > 0) {
+      buf.copyWithin(0, start, end);
+      end -= start;
+      start = 0;
+    }
   };
 }

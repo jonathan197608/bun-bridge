@@ -56,7 +56,7 @@ async fn decode_error_acks_every_claimed_slot() {
     for _ in 0..40 {
         while let Ok(f) = rx.try_recv() {
             if f[4] == wire::KIND_ACK {
-                acked.extend(wire::parse_ack(&f[4..]));
+                acked.extend(wire::parse_ack(&f[4..]).unwrap());
             }
         }
         if !acked.is_empty() {
@@ -147,13 +147,11 @@ async fn send_failure_reclaims_local_slots() {
 }
 
 #[test]
-fn parse_ack_caps_capacity_by_frame_length() {
+fn parse_ack_rejects_inflated_count() {
     let mut body = vec![0u8; 20];
     body[0] = wire::KIND_ACK;
     body[16..20].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
-    let v = wire::parse_ack(&body);
-    assert!(v.is_empty());
-    assert!(v.capacity() <= 1, "capacity={}", v.capacity());
+    assert!(wire::parse_ack(&body).is_none(), "inflated ACK count must fail closed");
 }
 
 fn dummy_handler() -> bun_bridge::Handler {
@@ -253,7 +251,7 @@ async fn error_and_none_responses_still_ack_their_slot() {
         for _ in 0..40 {
             while let Ok(f) = rx.try_recv() {
                 if f[4] == wire::KIND_ACK {
-                    slots.extend(wire::parse_ack(&f[4..]));
+                    slots.extend(wire::parse_ack(&f[4..]).unwrap());
                 }
             }
             if !slots.is_empty() { break; }
@@ -485,7 +483,7 @@ async fn response_slot_zero_is_acked() {
         .unwrap()
         .unwrap();
     assert_eq!(ack[4], wire::KIND_ACK, "slot 0 must produce an ACK, not be treated as no-slot");
-    let slots = wire::parse_ack(&ack[4..]);
+    let slots = wire::parse_ack(&ack[4..]).unwrap();
     assert!(slots.contains(&0), "ACK must contain slot 0, got {slots:?}");
     peer_shm.release(0);
     assert_eq!(peer_shm.free_count(), 1, "peer must reclaim slot 0 after ACK");
@@ -557,7 +555,7 @@ async fn shared_string_and_bytes_slot_is_acked_only_after_handler() {
     while tokio::time::Instant::now() < deadline {
         let frame = tokio::time::timeout_at(deadline, rx.recv()).await.unwrap().unwrap();
         if frame[4] == wire::KIND_ACK {
-            acked = wire::parse_ack(&frame[4..]);
+            acked = wire::parse_ack(&frame[4..]).unwrap();
             break;
         }
     }
@@ -634,7 +632,7 @@ async fn handler_panic_returns_error_and_acks_slots() {
             let r = wire::parse_res(&frame[4..]).unwrap();
             error = r.rkind == wire::RT_ERR && String::from_utf8_lossy(r.msg).contains("handler panicked");
         } else if frame[4] == wire::KIND_ACK {
-            acked = wire::parse_ack(&frame[4..]);
+            acked = wire::parse_ack(&frame[4..]).unwrap();
         }
     }
     assert!(error, "handler panic must become an RPC error");
@@ -713,4 +711,13 @@ async fn large_negotiated_tables_are_indexed_without_nested_scans() {
     peer.dispatch(frame[4..].to_vec());
     assert_eq!(peer.method_table().len(), N * 2);
     assert!(t.elapsed() < Duration::from_secs(2), "on_hi took {:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn ack_with_trailing_bytes_fails_closed() {
+    let (peer, _rx) = Peer::new("rust-parent", 8, None, 1);
+    let mut bad = wire::build_ack(&[1]);
+    bad.extend_from_slice(&[0; 4]);
+    peer.dispatch(bad[4..].to_vec());
+    assert!(peer.wait_ready().await.is_err(), "padded ACK must shut down the link");
 }

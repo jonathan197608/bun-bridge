@@ -397,3 +397,31 @@ fn entry_ts_lists_free_global_writes() {
     assert!(!entry.contains("name: \"DEMO_CONFIG\""), "{entry}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dynamic_import_and_require_out_of_tree_are_scanned() {
+    let root = tempdir("dynimport");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    std::fs::write(root.join("shared/dyn.mts"), "DYN_GLOBAL = 1;\nexport const D = 1;\n").unwrap();
+    std::fs::write(root.join("shared/req.mjs"), "REQ_GLOBAL = 2;\nexport const R = 2;\n").unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "export async function go(): Promise<number> {\n\
+           const d = await import(\"../shared/dyn.mjs\");\n\
+           const r = require(\"../shared/req.mjs\");\n\
+           return d.D + r.R;\n\
+         }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("name: \"DYN_GLOBAL\""), "dynamic import write missed: {entry}");
+    assert!(entry.contains("name: \"REQ_GLOBAL\""), "require write missed: {entry}");
+    let writes = entry.lines().find(|l| l.contains("const GLOBAL_WRITES")).unwrap();
+    assert!(!writes.contains(root.to_str().unwrap()), "build path leaked: {writes}");
+    let _ = std::fs::remove_dir_all(&root);
+}

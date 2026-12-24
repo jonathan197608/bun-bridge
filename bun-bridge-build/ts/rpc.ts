@@ -207,6 +207,7 @@ export class RpcEndpoint {
   /** Install parent-pushed read-only globals, failing closed on any static reassignment in child sources. */
   private installReadonlyGlobals(globals: ReadonlyGlobal[]) {
     const writes = this.opts.globalWrites ?? [];
+    const writeNames = new Set(writes.map((w) => w.name));
     const seen = new Set<string>();
     const installed: string[] = [];
     try {
@@ -215,11 +216,11 @@ export class RpcEndpoint {
         if (g.ro !== GLOBAL_RO) throw new Error(`readonly global \`${g.name}\` is not marked read-only`);
         if (seen.has(g.name)) throw new Error(`duplicate readonly global: \`${g.name}\``);
         seen.add(g.name);
-        const hit = writes.find((w) => w.name === g.name || w.name === GLOBAL_WRITE_ANY);
-        if (hit) {
-          const where = hit.name === GLOBAL_WRITE_ANY
+        if (writeNames.has(g.name) || writeNames.has(GLOBAL_WRITE_ANY)) {
+          const hit = writes.find((w) => w.name === g.name || w.name === GLOBAL_WRITE_ANY);
+          const where = hit?.name === GLOBAL_WRITE_ANY
             ? "dynamic globalThis write"
-            : `${hit.file}:${hit.line}:${hit.column}`;
+            : `${hit?.file}:${hit?.line}:${hit?.column}`;
           throw new Error(`readonly global \`${g.name}\` is reassigned in child source at ${where}`);
         }
         if (Object.prototype.hasOwnProperty.call(globalThis, g.name)) {
@@ -298,7 +299,7 @@ export class RpcEndpoint {
     console.error(`[rpc] method table negotiated: ${table.length} → ${JSON.stringify(table)}`);
     // Completeness check: every bare call the scanner classified as host-implemented must be
     // declared by the peer. Missing ones are reported, not fatal - the call fails when it happens.
-    const missing = (this.opts.expects ?? []).filter((n) => !peer.some((e) => e.name === n));
+    const missing = (this.opts.expects ?? []).filter((n) => !peerNames.has(n));
     if (missing.length) {
       console.error(
         `[rpc] WARNING: host does not implement ${missing.length} required method(s): ${missing.join(", ")}; calls to them will fail`,
@@ -363,7 +364,12 @@ export class RpcEndpoint {
       return;
     }
     if (h.kind === KIND.ACK) {
-      for (const slot of readAck(body)) {
+      const slots = readAck(body);
+      if (!slots) {
+        this.close(new RpcError("bad ack frame"));
+        return;
+      }
+      for (const slot of slots) {
         this.shm?.release(slot);
         this.wakeOne();
       }

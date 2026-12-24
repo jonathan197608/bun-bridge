@@ -184,6 +184,10 @@ pub fn build_hi_with_globals(
             let b = part.as_bytes();
             let n = u16::try_from(b.len())
                 .map_err(|_| format!("HI field too long ({} bytes, max 65535): {part}", b.len()))?;
+            // Bound the body as it grows instead of allocating up to ~800 MiB before failing.
+            if body.len().saturating_add(2 + b.len()) > MAX_FRAME_BODY {
+                return Err(format!("HI frame too large (max {MAX_FRAME_BODY} bytes)"));
+            }
             body.extend_from_slice(&n.to_le_bytes());
             body.extend_from_slice(b);
         }
@@ -393,19 +397,23 @@ pub fn parse_res(body: &[u8]) -> Option<Res<'_>> {
     })
 }
 
-pub fn parse_ack(body: &[u8]) -> Vec<u32> {
+/// Parse an ACK body. Like REQ/NOTI/HI/RES, the frame must be exact: a truncated or
+/// padded ACK signals a malformed or forged frame and must fail closed instead of
+/// silently clamping the count or ignoring trailing bytes.
+pub fn parse_ack(body: &[u8]) -> Option<Vec<u32>> {
     if body.len() < HEAD + 4 {
-        return Vec::new();
+        return None;
     }
-    // The count is untrusted; never allocate more than the frame can actually hold.
-    let max = (body.len() - (HEAD + 4)) / 4;
-    let n = (u32::from_le_bytes(body[HEAD..HEAD + 4].try_into().unwrap()) as usize).min(max);
+    let n = u32::from_le_bytes(body[HEAD..HEAD + 4].try_into().ok()?) as usize;
+    if body.len() != HEAD + 4 + n.checked_mul(4)? {
+        return None;
+    }
     let mut v = Vec::with_capacity(n);
     for i in 0..n {
         let o = HEAD + 4 + 4 * i;
-        v.push(u32::from_le_bytes(body[o..o + 4].try_into().unwrap()));
+        v.push(u32::from_le_bytes(body[o..o + 4].try_into().ok()?));
     }
-    v
+    Some(v)
 }
 
 #[cfg(test)]
@@ -473,6 +481,31 @@ mod tests {
         let mut padded = body.to_vec();
         padded.push(0);
         assert!(parse_res(&padded).is_none(), "RES with trailing bytes must fail closed");
+    }
+
+    #[test]
+    fn ack_is_exact_length() {
+        let frame = build_ack(&[1, 2]);
+        let body = &frame[4..];
+        assert_eq!(parse_ack(body), Some(vec![1, 2]));
+        let mut padded = body.to_vec();
+        padded.extend_from_slice(&[0; 4]);
+        assert!(parse_ack(&padded).is_none(), "ACK with trailing bytes must fail closed");
+        assert!(parse_ack(&body[..body.len() - 4]).is_none(), "truncated ACK must fail closed");
+        let mut inflated = body.to_vec();
+        inflated[HEAD..HEAD + 4].copy_from_slice(&99u32.to_le_bytes());
+        assert!(parse_ack(&inflated).is_none(), "inflated ACK count must fail closed");
+    }
+
+    #[test]
+    fn hi_frame_body_is_bounded() {
+        let big = SigEntry {
+            name: "m".into(),
+            params: "s".repeat(4096),
+            ret: "j".into(),
+        };
+        let entries: Vec<_> = (0..6000).map(|_| big.clone()).collect();
+        assert!(build_hi(&entries).is_err(), "HI > MAX_FRAME_BODY must fail closed");
     }
 
     #[test]

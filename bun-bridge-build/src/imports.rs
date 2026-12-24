@@ -32,7 +32,10 @@ struct Ref {
 }
 
 /// Runtime import/re-export specifiers of one file with their string-literal spans (`start..end`, including quotes).
-/// Used to rewrite specifiers that escape the mirrored source tree into absolute paths.
+/// Covers static import/export declarations plus static-analyzable `import("...")` and `require("...")`:
+/// Bun bundles those into the child too, so readonly-global write scanning and mirrored-tree
+/// specifier rewriting must see them (otherwise a dynamic import of an out-of-tree module bypasses
+/// both checks).
 pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(String, u32, u32)>, String> {
     let alloc = Allocator::default();
     let program = ast::parse(&alloc, path, src)?;
@@ -52,6 +55,41 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
             ));
         }
     }
+    struct DynamicSpecs<'a> {
+        out: &'a mut Vec<(String, u32, u32)>,
+    }
+    impl<'a> DynamicSpecs<'a> {
+        fn push(&mut self, s: &StringLiteral<'_>) {
+            self.out.push((
+                s.value.as_str().unwrap_or_default().to_string(),
+                s.span.start,
+                s.span.end,
+            ));
+        }
+    }
+    impl<'a> Visit<'a> for DynamicSpecs<'a> {
+        fn visit_import_expression(&mut self, e: &ImportExpression<'a>) {
+            if let Expression::StringLiteral(s) = &e.source {
+                self.push(s);
+            }
+            walk::walk_import_expression(self, e);
+        }
+        fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
+            if let Expression::Identifier(id) = &e.callee {
+                if id.name == "require" {
+                    if let Some(arg) = e.arguments.first().and_then(|a| a.as_expression()) {
+                        if let Expression::StringLiteral(s) = arg {
+                            self.push(s);
+                        }
+                    }
+                }
+            }
+            walk::walk_call_expression(self, e);
+        }
+    }
+    let mut v = DynamicSpecs { out: &mut out };
+    v.visit_program(&program);
+    out.sort_by_key(|(_, start, _)| *start);
     Ok(out)
 }
 
@@ -125,7 +163,12 @@ pub fn dependency_files(files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for (spec, _, _) in specifiers_with_spans(&file, &src)? {
             let Some(target) = resolve(&file, &spec) else { continue };
             let ext = target.extension().and_then(|e| e.to_str());
-            if !matches!(ext, Some("ts" | "js")) || target.to_string_lossy().ends_with(".d.ts") {
+            let name = target.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if !matches!(ext, Some("ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs"))
+                || name.ends_with(".d.ts")
+                || name.ends_with(".d.mts")
+                || name.ends_with(".d.cts")
+            {
                 continue;
             }
             if seen.insert(target.clone()) {
@@ -328,21 +371,29 @@ pub(crate) fn resolve(from: &Path, spec: &str) -> Option<PathBuf> {
     } else {
         from.parent()?.join(spec)
     };
+    const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
     let mut cands: Vec<PathBuf> = Vec::new();
     if base.extension().is_some() {
         cands.push(base.clone());
-        // NodeNext writes `./api.js` for a `./api.ts` source
-        if base.extension().and_then(|e| e.to_str()) == Some("js") {
-            cands.push(base.with_extension("ts"));
+        // NodeNext writes `./api.js` for a `./api.ts` source (and likewise for mjs/cjs/jsx)
+        let alt = match base.extension().and_then(|e| e.to_str()) {
+            Some("js") => Some("ts"),
+            Some("jsx") => Some("tsx"),
+            Some("mjs") => Some("mts"),
+            Some("cjs") => Some("cts"),
+            _ => None,
+        };
+        if let Some(alt) = alt {
+            cands.push(base.with_extension(alt));
         }
     } else {
-        for ext in ["ts", "js"] {
+        for ext in EXTS {
             let mut p = base.as_os_str().to_owned();
             p.push(".");
             p.push(ext);
             cands.push(PathBuf::from(p));
         }
-        for ext in ["ts", "js"] {
+        for ext in EXTS {
             cands.push(base.join(format!("index.{ext}")));
         }
     }

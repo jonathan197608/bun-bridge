@@ -910,7 +910,10 @@ impl Peer {
                 self.on_hi(peer_table);
             }
             wire::KIND_ACK => {
-                let slots = wire::parse_ack(&body);
+                let Some(slots) = wire::parse_ack(&body) else {
+                    self.shutdown("bad ack frame");
+                    return;
+                };
                 if let Some(shm) = &self.shm {
                     for slot in &slots {
                         shm.release_tagged(*slot, "peer.ack");

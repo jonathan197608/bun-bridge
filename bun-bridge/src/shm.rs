@@ -37,6 +37,8 @@ pub struct Shm {
     free_set: Mutex<std::collections::HashSet<u32>>,
     /// Serializes multi-slot allocations so a per-class quota check cannot race with another sender
     alloc_lock: Mutex<()>,
+    /// Identity (dev, ino) of the file this creator created, so cleanup never unlinks a replaced path
+    fresh_ident: Option<(u64, u64)>,
 }
 
 // Safety: alloc_write touches only the region at own_off, view reads only the region at peer_off;
@@ -57,6 +59,64 @@ fn bad_shm(msg: impl Into<String>) -> std::io::Error {
 }
 
 #[cfg(unix)]
+fn file_identity(f: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = f.metadata().ok()?;
+    Some((md.dev(), md.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_f: &std::fs::File) -> Option<(u64, u64)> {
+    Some((0, 0))
+}
+
+/// Remove `path` only when it still names the exact file we created. A pre-existing or
+/// replaced path (possibly owned by another process) must never be unlinked on cleanup.
+pub(crate) fn remove_fresh(path: &std::path::Path, ident: Option<(u64, u64)>) {
+    let Some((dev, ino)) = ident else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::metadata(path) {
+            if md.dev() == dev && md.ino() == ino {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dev, ino);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// RAII cleanup for a freshly created arena file during `Shm::create`.
+struct FreshGuard {
+    path: std::path::PathBuf,
+    ident: Option<(u64, u64)>,
+    armed: bool,
+}
+
+impl FreshGuard {
+    fn new(path: &str, ident: Option<(u64, u64)>) -> Self {
+        Self { path: std::path::PathBuf::from(path), ident, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FreshGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_fresh(&self.path, self.ident);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     // kill(pid, 0) succeeds for a live process; EPERM also means it exists.
     unsafe {
@@ -69,7 +129,7 @@ fn pid_alive(pid: u32) -> bool {
 /// Reuse (e.g. a fixed `RPC_SHM` path after a crash) is allowed only for a regular file owned
 /// by this uid; permissions are tightened to 0600 before any truncation.
 #[cfg(unix)]
-fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
+fn open_arena(path: &str, len: usize) -> std::io::Result<(std::fs::File, Option<(u64, u64)>)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let opts = |fresh: bool| {
         let mut o = OpenOptions::new();
@@ -81,8 +141,11 @@ fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
         }
         o
     };
-    let f = match opts(true).open(path) {
-        Ok(f) => f,
+    let (f, ident) = match opts(true).open(path) {
+        Ok(f) => {
+            let ident = file_identity(&f);
+            (f, ident)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             use std::io::Read;
             let mut f = opts(false).open(path)?;
@@ -117,23 +180,30 @@ fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
             }
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.set_len(0)?;
-            f
+            (f, None) // reused arena: never unlink on a later failure
         }
         Err(e) => return Err(e),
     };
-    f.set_len(len as u64)?;
-    Ok(f)
+    if let Err(e) = f.set_len(len as u64) {
+        remove_fresh(std::path::Path::new(path), ident);
+        return Err(e);
+    }
+    Ok((f, ident))
 }
 
 #[cfg(not(unix))]
-fn open_arena(path: &str, len: usize) -> std::io::Result<std::fs::File> {
+fn open_arena(path: &str, len: usize) -> std::io::Result<(std::fs::File, Option<(u64, u64)>)> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(path)?;
-    f.set_len(len as u64)?;
-    Ok(f)
+    let ident = file_identity(&f);
+    if let Err(e) = f.set_len(len as u64) {
+        remove_fresh(std::path::Path::new(path), ident);
+        return Err(e);
+    }
+    Ok((f, ident))
 }
 
 impl Shm {
@@ -222,7 +292,8 @@ impl Shm {
         if len > LIMIT {
             return Err(bad_shm("shm size exceeds u32 offset limit: shrink RPC_SHM_SLOT"));
         }
-        let f = open_arena(path, len)?;
+        let (f, ident) = open_arena(path, len)?;
+        let mut fresh = FreshGuard::new(path, ident);
 
         let mut map = unsafe { MmapOptions::new().len(len).map_mut(&f)? };
         map[0..4].copy_from_slice(MAGIC);
@@ -239,7 +310,7 @@ impl Shm {
         // Written last: an existing arena with a live creator pid must never be reinitialized.
         map[32..36].copy_from_slice(&std::process::id().to_le_bytes());
 
-        Ok(Shm {
+        let shm = Shm {
             map: UnsafeCell::new(map),
             slot_size,
             slot_count,
@@ -249,7 +320,15 @@ impl Shm {
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
             alloc_lock: Mutex::new(()),
-        })
+            fresh_ident: ident,
+        };
+        fresh.disarm();
+        Ok(shm)
+    }
+
+    /// Identity of the file created by this side (None for a joiner or reused arena).
+    pub(crate) fn fresh_identity(&self) -> Option<(u64, u64)> {
+        self.fresh_ident
     }
 
     /// Joiner side: region B belongs to self
@@ -335,6 +414,7 @@ impl Shm {
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
             alloc_lock: Mutex::new(()),
+            fresh_ident: None,
         })
     }
 
@@ -450,5 +530,27 @@ impl Shm {
         let off = self.peer_off + slot as usize * self.slot_size;
         let map = unsafe { &*self.map.get() };
         Some(&map[off..off + len as usize])
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_fresh_only_unlinks_its_own_inode() {
+        let p = "/tmp/bb-remove-fresh-inode.shm";
+        let _ = std::fs::remove_file(p);
+        std::fs::write(p, b"original").unwrap();
+        let ident = file_identity(&std::fs::File::open(p).unwrap());
+        // Replace the path with a different inode (as another process could).
+        std::fs::remove_file(p).unwrap();
+        std::fs::write(p, b"replacement").unwrap();
+        let other = file_identity(&std::fs::File::open(p).unwrap());
+        assert_ne!(ident, other);
+        remove_fresh(std::path::Path::new(p), ident);
+        assert_eq!(std::fs::read(p).unwrap(), b"replacement", "replaced path must survive cleanup");
+        remove_fresh(std::path::Path::new(p), other);
+        assert!(std::fs::metadata(p).is_err(), "matching inode must be removed");
     }
 }
