@@ -277,6 +277,21 @@ impl Shm {
         };
         #[cfg(not(unix))]
         let f = OpenOptions::new().read(true).write(true).open(path)?;
+        // Joining must apply the same file-identity rules as reuse: a regular file owned by this uid.
+        let md = f.metadata()?;
+        if !md.file_type().is_file() {
+            return Err(bad_shm("shm path is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.uid() != unsafe { libc::geteuid() } {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to open shm file not owned by this user",
+                ));
+            }
+        }
         let map = unsafe { MmapOptions::new().map_mut(&f)? };
         if map.len() < HEADER_LEN {
             return Err(bad_shm("short shm header"));

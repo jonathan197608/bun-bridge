@@ -256,7 +256,11 @@ export class RpcEndpoint {
         console.error(`[rpc] installed ${globals.length} readonly global(s): ${globals.map((g) => g.name).join(", ")}`);
       }
     } catch (e) {
-      for (const name of installed) delete (globalThis as any)[name];
+      // Defined globals are non-configurable, so `delete` throws in strict mode and would mask
+      // the original error; Reflect.deleteProperty returns false instead of throwing.
+      for (const name of installed) {
+        try { Reflect.deleteProperty(globalThis, name); } catch {}
+      }
       throw e;
     }
   }
@@ -264,8 +268,17 @@ export class RpcEndpoint {
   /** Peer method table received: build the union, install read-only globals and verify signatures */
   private onHi(peer: SigEntry[], globals: ReadonlyGlobal[]) {
     const mine = this.localTable;
+    // Validate and index the peer table once: nested scans over 32k x 32k entries stall the read loop.
+    const peerNames = new Set<string>();
+    for (const e of peer) {
+      if (!validSigEntry(e) || peerNames.has(e.name)) {
+        this.close(new RpcError("invalid or duplicate method in peer HI"));
+        return;
+      }
+      peerNames.add(e.name);
+    }
     // Hard rule: a name belongs to exactly one side. A duplicate means ambiguous ownership, so fail instead of picking one.
-    const dup = mine.find((m) => peer.some((e) => e.name === m.name));
+    const dup = mine.find((m) => peerNames.has(m.name));
     if (dup) {
       this.close(new RpcError(`duplicate method: ${dup.name} implemented on both sides`));
       return;

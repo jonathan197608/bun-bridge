@@ -139,11 +139,25 @@ impl<'a> Visit<'a> for AmbientSymbols {
     }
 }
 
+/// Peel wrappers that do not change runtime identity, e.g. `(globalThis as any)` or `globalThis!`.
+fn unwrap_transparent<'a, 'b>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    let mut cur = e;
+    loop {
+        cur = match cur {
+            Expression::ParenthesizedExpression(p) => &p.expression,
+            Expression::TSAsExpression(t) => &t.expression,
+            Expression::TSSatisfiesExpression(t) => &t.expression,
+            Expression::TSNonNullExpression(t) => &t.expression,
+            _ => return cur,
+        };
+    }
+}
+
 fn is_unresolved_global_this<'a>(
     obj: &Expression<'a>,
     unresolved: &HashSet<ReferenceId>,
 ) -> bool {
-    let Expression::Identifier(id) = obj else {
+    let Expression::Identifier(id) = unwrap_transparent(obj) else {
         return false;
     };
     id.name == "globalThis"
@@ -154,7 +168,7 @@ fn is_unresolved_global_this<'a>(
 }
 
 fn computed_prop_name<'a>(expr: &Expression<'a>) -> Option<String> {
-    match expr {
+    match unwrap_transparent(expr) {
         Expression::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
             Some(t.quasis[0].value.cooked.as_ref()?.as_str()?.to_string())
@@ -346,6 +360,19 @@ CONFIG = "x";
     fn detects_optional_member_delete() {
         let names = write_names("delete globalThis?.CONFIG;");
         assert!(names.contains(&"CONFIG".to_string()), "missing CONFIG in {names:?}");
+    }
+
+    #[test]
+    fn detects_parenthesized_and_ts_cast_global_this_writes() {
+        let names = write_names(
+            "(globalThis as any).CONFIG = 1;\n\
+             (globalThis as any)[\"CONFIG\"] = 2;\n\
+             (globalThis).CONFIG = 3;\n\
+             (globalThis as any)[dynamicKey] = 4;\n\
+             delete (globalThis as any).CONFIG;\n",
+        );
+        assert!(names.contains(&"CONFIG".to_string()), "missing CONFIG in {names:?}");
+        assert!(names.contains(&GLOBAL_WRITE_ANY.to_string()), "missing wildcard in {names:?}");
     }
 
     #[test]

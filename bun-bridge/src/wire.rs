@@ -381,7 +381,8 @@ pub fn parse_res(body: &[u8]) -> Option<Res<'_>> {
         return None;
     }
     let mlen = u16::from_le_bytes([body[base + 8], body[base + 9]]) as usize;
-    if body.len() < base + 12 + mlen {
+    // Like REQ/NOTI/HI, a RES frame must be exact: trailing bytes signal a malformed or forged frame.
+    if body.len() != base + 12 + mlen {
         return None;
     }
     Some(Res {
@@ -462,6 +463,16 @@ mod tests {
         assert!(parse_hi(body).is_none());
         let back = parse_hi_with_globals(body, true).unwrap();
         assert_eq!(back, (entries, globals));
+    }
+
+    #[test]
+    fn res_rejects_trailing_bytes() {
+        let frame = build_res(7, RT_ERR, 0, 0, b"boom");
+        let body = &frame[4..];
+        assert!(parse_res(body).is_some());
+        let mut padded = body.to_vec();
+        padded.push(0);
+        assert!(parse_res(&padded).is_none(), "RES with trailing bytes must fail closed");
     }
 
     #[test]

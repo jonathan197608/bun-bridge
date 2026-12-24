@@ -198,6 +198,13 @@ export class ShmArena {
     let got = 0;
     let fileSize = 0;
     try {
+      // Joining must apply the same file-identity rules as reuse: a regular file owned by this uid.
+      const st = fs.fstatSync(fd);
+      const me = uid();
+      if (!st.isFile()) throw new Error(`shm path is not a regular file: ${path}`);
+      if (me !== null && st.uid !== me) {
+        throw new Error(`refusing to open shm file not owned by this user: ${path}`);
+      }
       while (got < HEADER_LEN) {
         const n = fs.readSync(fd, hdr, got, HEADER_LEN - got, got);
         if (n === 0) break;

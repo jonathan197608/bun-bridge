@@ -685,3 +685,32 @@ async fn setup_panic_does_not_spawn_child() {
     let _ = std::fs::remove_file(script);
     let _ = std::fs::remove_file(shm);
 }
+
+#[cfg(unix)]
+#[test]
+fn shm_open_rejects_non_regular_file() {
+    let err = match Shm::open("/dev/null") {
+        Ok(_) => panic!("/dev/null must not be accepted as an arena"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
+#[tokio::test]
+async fn large_negotiated_tables_are_indexed_without_nested_scans() {
+    // 32767 x 32767 nested comparisons would stall the reader for seconds; on_hi must build an index.
+    const N: usize = 32767;
+    let (peer, _rx) = Peer::new("rust-parent", 8, None, 1);
+    let h = dummy_handler();
+    for i in 0..N {
+        peer.register(&format!("l{i:05}"), "", "v", h.clone()).unwrap();
+    }
+    let entries: Vec<wire::SigEntry> = (0..N)
+        .map(|i| wire::SigEntry { name: format!("p{i:05}"), params: String::new(), ret: "v".into() })
+        .collect();
+    let frame = wire::build_hi(&entries).unwrap();
+    let t = Instant::now();
+    peer.dispatch(frame[4..].to_vec());
+    assert_eq!(peer.method_table().len(), N * 2);
+    assert!(t.elapsed() < Duration::from_secs(2), "on_hi took {:?}", t.elapsed());
+}

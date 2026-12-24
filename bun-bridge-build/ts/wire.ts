@@ -125,13 +125,14 @@ export function encAck(slots: number[]): Uint8Array {
   return out;
 }
 
-/** Parse a RES body; returns null on a truncated frame (matching Rust's parse_res). */
+/** Parse a RES body; returns null on a truncated or trailing-byte frame (matching Rust's parse_res). */
 export function readRes(b: Uint8Array) {
   const base = HEAD;
   if (b.byteLength < base + 12) return null;
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const mlen = dv.getUint16(base + 8, true);
-  if (b.byteLength < base + 12 + mlen) return null;
+  // Like REQ/NOTI/HI, a RES frame must be exact: trailing bytes signal a malformed or forged frame.
+  if (b.byteLength !== base + 12 + mlen) return null;
   return {
     rkind: b[8], // rkind from the header
     slot: dv.getUint32(base, true),
@@ -377,7 +378,9 @@ export function makeDecoder(onFrame: (body: Uint8Array) => void) {
     }
     let off = 0;
     for (;;) {
-      if (buf.length - off < 4 + HEAD) break;
+      // Validate the 4-byte length as soon as it exists, instead of buffering until 4+HEAD bytes
+      // arrive: a truncated/invalid length prefix must fail closed immediately (matching Rust).
+      if (buf.length - off < 4) break;
       const dv = new DataView(buf.buffer, buf.byteOffset + off);
       const n = dv.getUint32(0, true);
       if (n < HEAD || n > 64 * 1024 * 1024) throw new Error(`bad frame length: ${n}`);

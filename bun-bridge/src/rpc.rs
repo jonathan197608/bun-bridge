@@ -556,8 +556,9 @@ impl Peer {
     /// Peer method table received: build the union and verify signatures
     fn on_hi(&self, peer: Vec<crate::wire::SigEntry>) {
         let mine = self.local_table();
+        // Never use a nested scan here: a 32k x 32k table would block the reader thread for seconds.
         let mut peer_names = std::collections::HashSet::with_capacity(peer.len());
-        if peer.iter().any(|e| !wire::valid_sig_entry(e) || !peer_names.insert(&e.name)) {
+        if peer.iter().any(|e| !wire::valid_sig_entry(e) || !peer_names.insert(e.name.as_str())) {
             self.shutdown("invalid or duplicate method in peer HI");
             return;
         }
@@ -568,7 +569,7 @@ impl Peer {
             return;
         }
         // Hard rule: a method name belongs to exactly one side. A duplicate means ambiguous ownership, so fail the link.
-        if let Some(dup) = mine.iter().find(|m| peer.iter().any(|e| e.name == m.name)) {
+        if let Some(dup) = mine.iter().find(|m| peer_names.contains(m.name.as_str())) {
             self.shutdown(&format!(
                 "duplicate method: {} implemented on both sides",
                 dup.name
