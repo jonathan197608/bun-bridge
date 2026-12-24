@@ -355,7 +355,9 @@ export class RpcEndpoint {
       }
       let hi: HiPayload;
       try {
-        hi = readHi(body);
+        // Globals are strictly parent -> child: idStart is odd on the parent (default 1),
+        // even on the child (2). A parent must reject any globals pushed by the peer.
+        hi = readHi(body, (this.opts.idStart ?? 1) % 2 === 0);
       } catch (e: any) {
         this.close(new RpcError(`bad hi frame: ${e?.message ?? e}`));
         return;
@@ -371,14 +373,23 @@ export class RpcEndpoint {
       }
       for (const slot of slots) {
         this.shm?.release(slot);
-        this.wakeOne();
       }
+      this.wakeWaiters();
       return;
     }
     if (h.kind === KIND.RES) {
       const r = readRes(body);
       if (!r) {
         this.close(new RpcError("short res frame"));
+        return;
+      }
+      // Fail closed on a response whose slot cannot be read before it is ACKed,
+      // matching the strict AT.S/AT.Y argument validation above.
+      if (
+        (r.rkind === RT.S || r.rkind === RT.J || r.rkind === RT.B) &&
+        (!this.shm || !this.shm.view(r.slot, r.len))
+      ) {
+        this.close(new RpcError("bad response slot"));
         return;
       }
       this.onResponse(h.id, r);
@@ -725,9 +736,11 @@ export class RpcEndpoint {
     });
   }
 
-  private wakeOne() {
-    const w = this.slotWaiters.shift();
-    if (w) w(true);
+  /** Wake every slot waiter; each `waitSlot` check() decides whether its own need is now met.
+   *  Waking only the first waiter can stall a satisfiable caller behind one that needs more slots
+   *  than were freed (Rust uses `slot_notify.notify_waiters()` for the same reason). */
+  private wakeWaiters() {
+    for (const w of [...this.slotWaiters]) w(true);
   }
 
   /** Reserve all slots or none before writing; timing out returns null (never falls back to inline) */
@@ -774,7 +787,7 @@ export class RpcEndpoint {
         }
         if (descs.length === need) return descs;
         for (const [slot] of descs) shm.release(slot); // not enough slots: give them all back and wait again
-        this.wakeOne();
+        this.wakeWaiters();
         continue;
       }
       const left = deadline - Date.now();

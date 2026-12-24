@@ -927,6 +927,14 @@ impl Peer {
                     self.shutdown("short res");
                     return;
                 };
+                // Fail closed on a response whose slot cannot be read before it is ACKed,
+                // matching the strict AT_S/AT_Y argument validation in decode_args.
+                if matches!(r.rkind, wire::RT_S | wire::RT_J | wire::RT_B)
+                    && self.shm.as_ref().map_or(true, |s| s.view(r.slot, r.len).is_none())
+                {
+                    self.shutdown("bad response slot");
+                    return;
+                }
                 self.on_response(h.id as u64, &r);
             }
             wire::KIND_REQ | wire::KIND_NOTI => {

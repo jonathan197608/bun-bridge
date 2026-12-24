@@ -307,13 +307,15 @@ export function encHi(entries: SigEntry[], globals: ReadonlyGlobal[] = []): Uint
   return out;
 }
 
-/** Parse a HI body; throws on unknown flags, truncation, invalid UTF-8/JSON or non-readonly globals. */
-export function readHi(body: Uint8Array): HiPayload {
+/** Parse a HI body; throws on unknown flags, truncation, invalid UTF-8/JSON or non-readonly globals.
+ *  `allowGlobals=false` enforces the one-way parent -> child rule on the parent side (matching Rust's parse_hi). */
+export function readHi(body: Uint8Array, allowGlobals = true): HiPayload {
   if (body.byteLength < HEAD + 2) throw new Error("truncated hi frame");
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const flags = body[9];
   if (flags & ~HI_FLAG_GLOBALS) throw new Error("unknown hi flags");
   const hasGlobals = (flags & HI_FLAG_GLOBALS) !== 0;
+  if (hasGlobals && !allowGlobals) throw new Error("peer HI must not push globals to parent");
   const n = dv.getUint16(HEAD, true);
   const dec = new TextDecoder("utf-8", { fatal: true });
   const entries: SigEntry[] = [];

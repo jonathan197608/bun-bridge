@@ -416,15 +416,32 @@ impl Drop for Bridge {
 }
 
 fn default_shm_path() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!("bun-bridge-{}-{nanos}.shm", std::process::id());
+    // A monotonic per-process suffix prevents two bridges created in the same clock tick from
+    // colliding on one arena path (which would hit the live-creator pid check and degrade to no shm).
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("bun-bridge-{}-{nanos}-{seq}.shm", std::process::id());
     let base = if Path::new("/dev/shm").is_dir() {
         PathBuf::from("/dev/shm")
     } else {
         std::env::temp_dir()
     };
     base.join(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn default_shm_paths_are_unique_within_one_process() {
+        let paths: HashSet<_> = (0..64).map(|_| default_shm_path()).collect();
+        assert_eq!(paths.len(), 64, "each bridge in one process needs its own arena path");
+        assert!(paths.iter().all(|p| p.extension().is_some_and(|e| e == "shm")));
+    }
 }

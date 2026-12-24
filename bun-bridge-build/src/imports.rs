@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::{ReferenceId, SemanticBuilder, SymbolId};
 
 use crate::ast;
 
@@ -55,8 +56,48 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
             ));
         }
     }
+    // Only a free (unbound or ambient-declared) `require` is Bun's module loader. A local
+    // `function require(...)` / `const require = ...` / parameter shadowing it is ordinary code,
+    // and treating its string argument as a module specifier would rewrite user data or pull
+    // unrelated files into the readonly-global write scan set.
+    let sem = SemanticBuilder::new().build(&program);
+    let scoping = sem.semantic.scoping();
+    let mut unresolved: std::collections::HashSet<ReferenceId> = scoping
+        .root_unresolved_references()
+        .values()
+        .flatten()
+        .copied()
+        .collect();
+    let mut ambient_require: std::collections::HashSet<SymbolId> = std::collections::HashSet::new();
+    for stmt in &program.body {
+        match stmt {
+            Statement::VariableDeclaration(d) if d.declare => {
+                for decl in &d.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                        if id.name == "require" {
+                            if let Some(sym) = id.symbol_id.get() {
+                                ambient_require.insert(sym);
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) if f.declare => {
+                if f.id.as_ref().is_some_and(|id| id.name == "require") {
+                    if let Some(Some(sym)) = f.id.as_ref().map(|id| id.symbol_id.get()) {
+                        ambient_require.insert(sym);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for sym in ambient_require {
+        unresolved.extend(scoping.get_resolved_reference_ids(sym).iter().copied());
+    }
     struct DynamicSpecs<'a> {
         out: &'a mut Vec<(String, u32, u32)>,
+        unresolved: &'a std::collections::HashSet<ReferenceId>,
     }
     impl<'a> DynamicSpecs<'a> {
         fn push(&mut self, s: &StringLiteral<'_>) {
@@ -76,7 +117,9 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
         }
         fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
             if let Expression::Identifier(id) = &e.callee {
-                if id.name == "require" {
+                if id.name == "require"
+                    && id.reference_id.get().is_some_and(|rid| self.unresolved.contains(&rid))
+                {
                     if let Some(arg) = e.arguments.first().and_then(|a| a.as_expression()) {
                         if let Expression::StringLiteral(s) = arg {
                             self.push(s);
@@ -87,7 +130,7 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
             walk::walk_call_expression(self, e);
         }
     }
-    let mut v = DynamicSpecs { out: &mut out };
+    let mut v = DynamicSpecs { out: &mut out, unresolved: &unresolved };
     v.visit_program(&program);
     out.sort_by_key(|(_, start, _)| *start);
     Ok(out)
@@ -625,6 +668,27 @@ mod tests {
         assert!(!is_internal(&set, &files[0], "other"), "{set:?}");
         assert!(is_internal(&set, &files[1], "u"), "{set:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shadowed_require_is_not_a_module_specifier() {
+        let p = PathBuf::from("a.ts");
+        let shadowed = "function require(p: string): string { return p; }\n\
+                        export const s = require(\"./business.ts\");\n";
+        let specs = specifiers_with_spans(&p, shadowed).unwrap();
+        assert!(specs.is_empty(), "local require must not be treated as an import: {specs:?}");
+
+        let shadowed_param = "export function f(require: (s: string) => string): string {\n\
+                              return require(\"./business.ts\");\n}\n";
+        assert!(specifiers_with_spans(&p, shadowed_param).unwrap().is_empty());
+
+        let ambient = "declare function require(s: string): any;\n\
+                       const r = require(\"./real.ts\");\n\
+                       const d = import(\"./dyn.ts\");\n";
+        let specs = specifiers_with_spans(&p, ambient).unwrap();
+        assert_eq!(specs.len(), 2, "{specs:?}");
+        assert_eq!(specs[0].0, "./real.ts");
+        assert_eq!(specs[1].0, "./dyn.ts");
     }
 
     #[test]

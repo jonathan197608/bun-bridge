@@ -425,3 +425,23 @@ fn dynamic_import_and_require_out_of_tree_are_scanned() {
     assert!(!writes.contains(root.to_str().unwrap()), "build path leaked: {writes}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shadowed_require_does_not_pull_user_strings_into_dependency_scan() {
+    let root = tempdir("shadowreq");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    // Not actually a module dependency: `require` in a.ts is a local helper.
+    std::fs::write(root.join("shared/user.ts"), "CONFIG = 1;\n").unwrap();
+    let src = "function require(p: string): string { return p; }\n\
+               export function go(): string { return require(\"../shared/user.ts\"); }\n";
+    std::fs::write(root.join("src/a.ts"), src).unwrap();
+    let out = root.join("out");
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(&out)
+        .generate_only()
+        .expect("build");
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(!entry.contains("name: \"CONFIG\""), "shadowed require must not scan unrelated file: {entry}");
+    assert!(art.entries.len() == 1, "only the entry source belongs to the scan set");
+    let _ = std::fs::remove_dir_all(&root);
+}

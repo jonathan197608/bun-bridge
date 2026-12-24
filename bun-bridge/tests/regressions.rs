@@ -721,3 +721,15 @@ async fn ack_with_trailing_bytes_fails_closed() {
     peer.dispatch(bad[4..].to_vec());
     assert!(peer.wait_ready().await.is_err(), "padded ACK must shut down the link");
 }
+
+#[tokio::test]
+async fn res_with_out_of_range_slot_fails_closed() {
+    let path = "/tmp/bb-regress-bad-res.shm";
+    let _ = std::fs::remove_file(path);
+    let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+    let (peer, _rx) = Peer::new("rust-parent", 8, Some(shm), 1);
+    let bad = wire::build_res(1, wire::RT_S, 9999, 0, b"");
+    peer.dispatch(bad[4..].to_vec());
+    assert!(peer.wait_ready().await.is_err(), "bad RES slot must shut down the link");
+    let _ = std::fs::remove_file(path);
+}
