@@ -97,6 +97,12 @@ pub fn scan_source(src: &str, file: &str) -> Result<Vec<FnSig>, ScanError> {
                 err(file, line_of(src, j), m)
             })?;
             let (ret_txt, after_ret) = parse_ret_after_parens(&clean, after_params);
+            // TypeScript overload declarations end with `;` and have no runtime body. Only the
+            // implementation is a bridge method; registering the overloads would duplicate the name.
+            if clean[after_ret..].trim_start().starts_with(';') {
+                i = after_ret;
+                continue;
+            }
             let ret_txt = if ret_txt.is_empty() {
                 doc.ret.clone().unwrap_or_default()
             } else {
@@ -838,6 +844,20 @@ export const CONFIG = { a: 1 };
                 ("blob".into(), "y".into(), "b".into()),
             ]
         );
+    }
+
+    #[test]
+    fn overload_signatures_do_not_shadow_the_implementation() {
+        let src = r#"
+export function render(value: string): string;
+export function render(value: number): number;
+export function render(value: string): string {
+  return value;
+}
+"#;
+        let got = scan_source(src, "overload.ts").unwrap();
+        assert_eq!(got.len(), 1, "only the implementation is a bridge method: {got:?}");
+        assert_eq!(got[0].name, "render");
     }
 
     #[test]

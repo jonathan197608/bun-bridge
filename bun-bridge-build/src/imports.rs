@@ -100,19 +100,28 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
         unresolved: &'a std::collections::HashSet<ReferenceId>,
     }
     impl<'a> DynamicSpecs<'a> {
-        fn push(&mut self, s: &StringLiteral<'_>) {
-            self.out.push((
-                s.value.as_str().unwrap_or_default().to_string(),
-                s.span.start,
-                s.span.end,
-            ));
+        fn push(&mut self, value: String, span: oxc_span::Span) {
+            self.out.push((value, span.start, span.end));
+        }
+        fn push_expr(&mut self, e: &Expression<'a>) {
+            match e {
+                Expression::StringLiteral(s) => {
+                    self.push(s.value.as_str().unwrap_or_default().to_string(), s.span.clone());
+                }
+                // A no-substitution template is exactly as static as a string literal. Missing
+                // it lets `import(\`./outside.ts\`)` bypass dependency scanning and specifier rewriting.
+                Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+                    if let Some(cooked) = t.quasis[0].value.cooked.as_ref().and_then(|v| v.as_str()) {
+                        self.push(cooked.to_string(), t.span.clone());
+                    }
+                }
+                _ => {}
+            }
         }
     }
     impl<'a> Visit<'a> for DynamicSpecs<'a> {
         fn visit_import_expression(&mut self, e: &ImportExpression<'a>) {
-            if let Expression::StringLiteral(s) = &e.source {
-                self.push(s);
-            }
+            self.push_expr(&e.source);
             walk::walk_import_expression(self, e);
         }
         fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
@@ -121,9 +130,7 @@ pub(crate) fn specifiers_with_spans(path: &Path, src: &str) -> Result<Vec<(Strin
                     && id.reference_id.get().is_some_and(|rid| self.unresolved.contains(&rid))
                 {
                     if let Some(arg) = e.arguments.first().and_then(|a| a.as_expression()) {
-                        if let Expression::StringLiteral(s) = arg {
-                            self.push(s);
-                        }
+                        self.push_expr(arg);
                     }
                 }
             }
@@ -689,6 +696,18 @@ mod tests {
         assert_eq!(specs.len(), 2, "{specs:?}");
         assert_eq!(specs[0].0, "./real.ts");
         assert_eq!(specs[1].0, "./dyn.ts");
+    }
+
+    #[test]
+    fn static_template_dynamic_imports_are_module_specifiers() {
+        let p = PathBuf::from("a.ts");
+        let src = "const a = import(`./dyn.ts`);\n\
+                   const b = require(`./req.ts`);\n\
+                   const c = import(`./${name}.ts`);\n";
+        let specs = specifiers_with_spans(&p, src).unwrap();
+        assert_eq!(specs.len(), 2, "only no-substitution templates are static: {specs:?}");
+        assert_eq!(specs[0].0, "./dyn.ts");
+        assert_eq!(specs[1].0, "./req.ts");
     }
 
     #[test]

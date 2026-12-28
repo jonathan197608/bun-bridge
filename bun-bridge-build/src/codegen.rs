@@ -78,7 +78,7 @@ pub fn emit_entry(
          // Never overwrite an existing global: a name already defined by user code or a library\n\
          // is not a host call, so warn and leave it alone instead of silently hijacking it.\n\
          for (const n of HOST_CALLS) {\n\
-         \x20 if ((globalThis as any)[n] !== undefined) {\n\
+         \x20 if (n in globalThis) {\n\
          \x20   log(\"WARNING: globalThis.\" + n + \" already defined; host shim skipped\");\n\
          \x20   continue;\n\
          \x20 }\n\
@@ -184,4 +184,23 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_shim_skips_existing_bindings_even_when_their_value_is_undefined() {
+        let dir = std::env::temp_dir().join(format!("bb-codegen-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = emit_entry(&dir, &[], &[], &["hostFn".into()], &[]).unwrap();
+        let text = std::fs::read_to_string(entry).unwrap();
+        assert!(
+            text.contains("if (n in globalThis)"),
+            "an existing own/inherited binding must never be overwritten: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -70,6 +70,33 @@ fn dir_collects_ts_and_js_at_any_depth() {
 }
 
 #[test]
+fn overloads_and_static_template_dependencies_build_cleanly() {
+    let root = tempdir("overload-template");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    std::fs::write(root.join("shared/h.ts"), "CONFIG = 1;\n").unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "const loaded = import(`../shared/h.ts`);\n\
+         export function render(value: string): string;\n\
+         export function render(value: number): number;\n\
+         export function render(value: string): string { return value; }\n",
+    )
+    .unwrap();
+
+    let art = bun_bridge_build::Build::new(root.join("src"))
+        .out_dir(root.join("out"))
+        .generate_only()
+        .expect("overloads and static template imports must build");
+    assert_eq!(art.methods.len(), 1, "{:?}", art.methods);
+    assert_eq!(art.methods[0].name, "a.render");
+
+    let entry = std::fs::read_to_string(&art.entry_ts).unwrap();
+    assert!(entry.contains("name: \"CONFIG\""), "template dependency write missing: {entry}");
+    assert_eq!(entry.matches("ep.register(\"a.render\"").count(), 1, "{entry}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn same_name_in_two_files_does_not_collide() {
     // With path prefixes, same-name exports in different files no longer clash
     let root = tempdir("noclash");
