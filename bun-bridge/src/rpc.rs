@@ -281,7 +281,8 @@ pub struct LocalMethod {
 pub struct Peer {
     name: &'static str,
     tx: mpsc::Sender<Vec<u8>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Out, RpcErr>>>>,
+    /// Wire ids are u32: key by u32 so a response after counter wrap can never match a stale u64 key.
+    pending: Mutex<HashMap<u32, oneshot::Sender<Result<Out, RpcErr>>>>,
     next_id: AtomicU64,
     /// Locally declared methods (name -> signature + implementation)
     local: Mutex<HashMap<String, LocalMethod>>,
@@ -540,6 +541,11 @@ impl Peer {
 
     /// Wait for negotiation to finish (every business call passes through here)
     async fn await_ready(&self) -> Result<(), RpcErr> {
+        self.await_ready_with(self.default_timeout()).await
+    }
+
+    async fn await_ready_with(&self, timeout: Duration) -> Result<(), RpcErr> {
+        let timeout = cap_timeout(timeout);
         let mut rx = self.ready_rx.clone();
         let wait = async {
             loop {
@@ -553,9 +559,9 @@ impl Peer {
                 }
             }
         };
-        tokio::time::timeout(self.default_timeout(), wait)
+        tokio::time::timeout(timeout, wait)
             .await
-            .map_err(|_| RpcErr::msg(format!("handshake timeout after {:?}", self.default_timeout())))?
+            .map_err(|_| RpcErr::msg(format!("handshake timeout after {timeout:?}")))?
     }
 
     /// Wait for negotiation (the parent may await once after startup to confirm the table)
@@ -811,7 +817,8 @@ impl Peer {
         blobs: Vec<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Out, RpcErr> {
-        self.await_ready().await?;
+        // Cap handshake with the caller's timeout too, or a slow/missing HI ignores it.
+        self.await_ready_with(timeout).await?;
         let mi = self
             .idx
             .lock()
@@ -838,8 +845,8 @@ impl Peer {
         let mut pending = self.pending();
         for _ in 0..=pending.len() {
             let id = self.next_id.fetch_add(2, Ordering::Relaxed) as u32;
-            if !pending.contains_key(&(id as u64)) {
-                pending.insert(id as u64, otx);
+            if !pending.contains_key(&id) {
+                pending.insert(id, otx);
                 return Ok(id);
             }
         }
@@ -858,22 +865,22 @@ impl Peer {
         // ids: parent odd (1,3,5...), child even (2,4,6...); wrap in u32 so the pending key
         // always matches the truncated u32 `id` carried by the wire frame.
         let (otx, orx) = oneshot::channel();
-        let id = self.reserve_call_id(otx)? as u64;
+        let id = self.reserve_call_id(otx)?;
         if let Err(e) = self
-            .send_call(wire::KIND_REQ, mi, id as u32, &params, blobs)
+            .send_call(wire::KIND_REQ, mi, id, &params, blobs)
             .await
         {
-            self.pending().remove(&(id as u64));
+            self.pending().remove(&id);
             return Err(e);
         }
         match tokio::time::timeout(timeout, orx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
-                self.pending().remove(&(id as u64));
+                self.pending().remove(&id);
                 Err(RpcErr::msg("channel closed"))
             }
             Err(_) => {
-                self.pending().remove(&(id as u64)); // a late response is silently dropped
+                self.pending().remove(&id); // a late response is silently dropped
                 Err(RpcErr::msg(format!("timeout after {:?}: {label}", timeout)))
             }
         }
@@ -1186,7 +1193,7 @@ impl Peer {
     }
 
     fn on_response(&self, id: u64, r: &wire::Res) {
-        if let Some(tx) = self.pending().remove(&id) {
+        if let Some(tx) = self.pending().remove(&(id as u32)) {
             let out = self.decode_res(r);
             let _ = tx.send(out);
         }
@@ -1293,7 +1300,7 @@ impl Peer {
     }
 
     /// The critical section only touches maps and never awaits while holding the lock
-    fn pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Out, RpcErr>>>> {
+    fn pending(&self) -> MutexGuard<'_, HashMap<u32, oneshot::Sender<Result<Out, RpcErr>>>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -1332,6 +1339,42 @@ mod tests {
         let (third_tx, _third_rx) = oneshot::channel();
         assert_eq!(peer.reserve_call_id(third_tx).unwrap(), 3);
         assert_eq!(peer.pending_len(), 4);
+    }
+
+    #[tokio::test]
+    async fn response_after_u32_wrap_reaches_the_matching_pending_call() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        // A call from the previous u32 wrap is still pending on wire id 1; the u64 counter is
+        // now at the same truncated wire id. keying pending by u64 used to insert a second
+        // distinct key and misdeliver the response to the stale call.
+        peer.next_id.store((1u64 << 32) + 1, Ordering::Relaxed);
+        let (old_tx, mut old_rx) = oneshot::channel();
+        peer.pending().insert(1, old_tx);
+        let (new_tx, mut new_rx) = oneshot::channel();
+        let id = peer.reserve_call_id(new_tx).unwrap();
+        assert_eq!(id, 3, "must skip wire id 1 still held by the older call");
+        let frame = wire::build_res(id, wire::RT_NONE, 0, 0, b"");
+        peer.dispatch(frame[4..].to_vec());
+        let out = tokio::time::timeout(Duration::from_secs(1), &mut new_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.is_ok());
+        assert!(peer.pending().contains_key(&1));
+        assert!(old_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn call_timeout_caps_handshake_wait() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        peer.set_default_timeout(Duration::from_secs(30));
+        let started = tokio::time::Instant::now();
+        let err = peer
+            .call_with_timeout("m", json!([]), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("handshake timeout after 50ms"), "{}", err.message);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
