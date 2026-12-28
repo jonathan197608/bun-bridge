@@ -618,6 +618,7 @@ impl Peer {
         id: u32,
         params: &Value,
         extra: Vec<Vec<u8>>,
+        deadline: tokio::time::Instant,
     ) -> Result<(), RpcErr> {
         let mut e = encode_args(params, extra)?;
         let mut reserved: Vec<(u32, u32)> = Vec::new();
@@ -640,9 +641,9 @@ impl Peer {
                     e.blobs.len()
                 )));
             }
-            let descs = self.alloc_slots(&e.blobs, true).await.ok_or_else(|| {
+            let descs = self.alloc_slots(&e.blobs, true, deadline).await.ok_or_else(|| {
                 eprintln!(
-                    "[{}] shm slots exhausted: waited {:?} (free={}/{}, held req={} resp={}, blobs={})",
+                    "[{}] shm slots exhausted: wait deadline reached (slot_wait={:?}, free={}/{}, held req={} resp={}, blobs={})",
                     self.name,
                     self.slot_wait,
                     shm.free_count(),
@@ -713,7 +714,10 @@ impl Peer {
                 .await;
         }
         let blob_len = blob.len();
-        let Some(descs) = self.alloc_slots(&[blob], false).await else {
+        let Some(descs) = self
+            .alloc_slots(&[blob], false, tokio::time::Instant::now() + self.slot_wait)
+            .await
+        else {
             let cap = self.shm.as_ref().map(|s| s.slot_size()).unwrap_or(0);
             let m = if blob_len > cap {
                 format!("response blob {blob_len} > slot {cap}: raise RPC_SHM_SLOT")
@@ -737,7 +741,12 @@ impl Peer {
     }
 
     /// Reserve all slots or none before writing; timing out returns None (never falls back to inline)
-    async fn alloc_slots(&self, blobs: &[Vec<u8>], is_req: bool) -> Option<Vec<(u32, u32)>> {
+    async fn alloc_slots(
+        &self,
+        blobs: &[Vec<u8>],
+        is_req: bool,
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<(u32, u32)>> {
         let shm = self.shm.as_ref()?;
         if blobs.is_empty() {
             return Some(Vec::new());
@@ -754,7 +763,6 @@ impl Peer {
         if need > quota {
             return None; // impossible to satisfy; never wait for the slot timeout
         }
-        let deadline = tokio::time::Instant::now() + self.slot_wait;
         loop {
             if *self.ready_rx.borrow() == 2 {
                 return None;
@@ -880,14 +888,21 @@ impl Peer {
         // always matches the truncated u32 `id` carried by the wire frame.
         let (otx, orx) = oneshot::channel();
         let id = self.reserve_call_id(otx)?;
+        // The caller's deadline also bounds slot allocation, so a saturated arena cannot make a
+        // short call hang for the full 30s `slot_wait` before the response timeout even starts.
+        let deadline = tokio::time::Instant::now() + timeout;
         if let Err(e) = self
-            .send_call(wire::KIND_REQ, mi, id, &params, blobs)
+            .send_call(wire::KIND_REQ, mi, id, &params, blobs, deadline)
             .await
         {
             self.pending().remove(&id);
-            return Err(e);
+            return Err(if deadline <= tokio::time::Instant::now() {
+                RpcErr::msg(format!("timeout after {:?}: {label}", timeout))
+            } else {
+                e
+            });
         }
-        match tokio::time::timeout(timeout, orx).await {
+        match tokio::time::timeout_at(deadline, orx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 self.pending().remove(&id);
@@ -914,9 +929,16 @@ impl Peer {
             eprintln!("[{}] notify: method not in table: {method}", self.name);
             return false;
         };
-        self.send_call(wire::KIND_NOTI, mi, 0, &params, Vec::new())
-            .await
-            .is_ok()
+        self.send_call(
+            wire::KIND_NOTI,
+            mi,
+            0,
+            &params,
+            Vec::new(),
+            tokio::time::Instant::now() + self.slot_wait,
+        )
+        .await
+        .is_ok()
     }
 
     /// Whether the endpoint has been shut down (EOF / protocol error / owner drop).
@@ -1419,6 +1441,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn call_timeout_caps_slot_wait() {
+        let path = "/tmp/bb-rpc-call-timeout-slot.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+        let (peer, mut rx) = Peer::new("test", 4, Some(shm.clone()), 1);
+        let hi = wire::build_hi(&[wire::SigEntry {
+            name: "m".into(),
+            params: "s".into(),
+            ret: "v".into(),
+        }])
+        .unwrap();
+        peer.dispatch(hi[4..].to_vec());
+        let _held = shm.alloc(1).unwrap(); // hold the only slot so alloc_slots waits
+        let started = tokio::time::Instant::now();
+        let err = peer
+            .call_with_timeout("m", json!(["x"]), Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("timeout after"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "slot wait must honor the caller timeout, got {:?}",
+            started.elapsed()
+        );
+        assert!(rx.try_recv().is_err(), "timed-out call must not enqueue a REQ");
+        assert_eq!(shm.free_count(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn oversized_call_blob_reports_slot_limit() {
         let path = "/tmp/bb-rpc-oversized-call-blob.shm";
         let _ = std::fs::remove_file(path);
@@ -1478,9 +1530,16 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let shm = Arc::new(Shm::create(path, 64, 1).unwrap());
         let (peer, mut rx) = Peer::new("test", 4, Some(shm), 1);
-        peer.send_call(wire::KIND_REQ, 0, 1, &json!(["x"]), Vec::new())
-            .await
-            .unwrap();
+        peer.send_call(
+            wire::KIND_REQ,
+            0,
+            1,
+            &json!(["x"]),
+            Vec::new(),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
@@ -1498,7 +1557,14 @@ mod tests {
         // Hold the only slot so alloc_slots would otherwise wait out the full 30s slot_wait.
         let (slot, _) = shm.alloc_write(b"x").unwrap();
         let p = peer.clone();
-        let waiter = tokio::spawn(async move { p.alloc_slots(&[b"y".to_vec()], true).await });
+        let waiter = tokio::spawn(async move {
+            p.alloc_slots(
+                &[b"y".to_vec()],
+                true,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+        });
         tokio::time::sleep(Duration::from_millis(30)).await;
         peer.shutdown("test close");
         let got = tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -1518,7 +1584,14 @@ mod tests {
         let (peer, mut rx) = Peer::new("test", 4, Some(shm.clone()), 1);
         peer.shutdown("test close");
         let r = peer
-            .send_call(wire::KIND_REQ, 0, 1, &json!(["x"]), Vec::new())
+            .send_call(
+                wire::KIND_REQ,
+                0,
+                1,
+                &json!(["x"]),
+                Vec::new(),
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
             .await;
         assert!(r.is_err(), "closed peer must not enqueue frames");
         assert_eq!(shm.free_count(), 2, "reserved slots must be reclaimed locally");

@@ -674,6 +674,7 @@ export class RpcEndpoint {
       // Clamp like Rust's cap_timeout (setTimeout overflows past 2^31-1 ms and fires immediately).
       const ms = clampTimeout(timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000);
       this.outInflight++;
+      const ctrl = new AbortController();
       let settled = false;
       const settle = (fn: () => void) => {
         if (settled) return;
@@ -684,11 +685,13 @@ export class RpcEndpoint {
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
+        // Abort any in-progress slot wait so a timed-out call never emits a late REQ.
+        ctrl.abort();
         settle(() => rej(new RpcError(`timeout after ${ms}ms: ${tag}`)));
       }, ms);
       (timer as any).unref?.();
       this.pending.set(id, { res: res as any, rej, timer, method: tag, settle });
-      void this.emit({ i: id, mi, p: params }).catch((e) => {
+      void this.emit({ i: id, mi, p: params }, ctrl.signal).catch((e) => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
         clearTimeout(timer);
@@ -744,18 +747,26 @@ export class RpcEndpoint {
   }
 
   /** Register the waiter before re-checking the condition, or a release between check and register loses the wakeup */
-  private waitSlot(ms: number, check: () => boolean): Promise<boolean> {
+  private waitSlot(ms: number, check: () => boolean, signal?: AbortSignal): Promise<boolean> {
     return new Promise((resolve) => {
       let done = false;
+      let timer: any;
       const finish = (ok: boolean) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         const i = this.slotWaiters.indexOf(finish);
         if (i >= 0) this.slotWaiters.splice(i, 1);
         resolve(ok);
       };
-      const timer = setTimeout(() => finish(false), Math.max(0, Math.min(ms, MAX_TIMEOUT_MS)));
+      const onAbort = () => finish(false);
+      if (signal?.aborted) {
+        finish(false);
+        return;
+      }
+      timer = setTimeout(() => finish(false), Math.max(0, Math.min(ms, MAX_TIMEOUT_MS)));
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.slotWaiters.push(finish);
       if (check()) finish(true);
     });
@@ -777,6 +788,7 @@ export class RpcEndpoint {
   private async allocSlots(
     blobs: Array<Uint8Array | string>,
     cls: "req" | "resp",
+    signal?: AbortSignal,
   ): Promise<Array<[number, number]> | null> {
     const shm = this.shm!;
     if (!blobs.length) return [];
@@ -792,7 +804,7 @@ export class RpcEndpoint {
     }
     const deadline = Date.now() + Math.max(0, Math.min(this.opts.slotWaitMs ?? 30_000, MAX_TIMEOUT_MS));
     for (;;) {
-      if (this.closed) return null;
+      if (this.closed || signal?.aborted) return null;
       this.flushFrees(); // return owed slots first, or the two sides wait on each other
       if (this.canAlloc(cls, need)) {
         const descs: Array<[number, number]> = [];
@@ -818,8 +830,12 @@ export class RpcEndpoint {
       const left = deadline - Date.now();
       if (left <= 0) return null;
       this.slotWaits++;
-      const ok = await this.waitSlot(left, () => this.closed || this.canAlloc(cls, need));
-      if (this.closed) return null;
+      const ok = await this.waitSlot(
+        left,
+        () => this.closed || !!signal?.aborted || this.canAlloc(cls, need),
+        signal,
+      );
+      if (this.closed || signal?.aborted) return null;
       if (!ok && !this.canAlloc(cls, need)) return null;
     }
   }
@@ -869,15 +885,19 @@ export class RpcEndpoint {
   }
 
   /** Single exit: requests, notifications and responses all leave here, keeping slots and frames in step */
-  private async emit(msg: any) {
-    if (this.closed) throw new RpcError("channel closed");
+  private async emit(msg: any, signal?: AbortSignal) {
+    if (this.closed || signal?.aborted) throw new RpcError("channel closed");
 
     // ---- request / notification ----
     if (msg.p !== undefined) {
       const { types, vals, blobs } = this.encParams(msg.p);
       if (blobs.length) {
         if (!this.shm) throw new RpcError("strings/bytes require shared memory: set RPC_SHM");
-        const descs = await this.allocSlots(blobs, "req");
+        const descs = await this.allocSlots(blobs, "req", signal);
+        if (signal?.aborted) {
+          if (descs) for (const [slot] of descs) this.shm!.release(slot);
+          throw new RpcError("request aborted");
+        }
         if (this.closed) {
           // The channel closed while awaiting slots: hand them back instead of leaking them.
           if (descs) for (const [slot] of descs) this.shm.release(slot);
