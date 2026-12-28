@@ -342,11 +342,14 @@ fn module_name(n: &ModuleExportName<'_>) -> String {
 
 /// Members touched through a namespace binding (`ns.foo`, `const { foo } = ns`), from AST nodes
 fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
-    struct Members<'a> {
-        ns: &'a str,
+    struct Members {
+        refs: HashSet<ReferenceId>,
         out: Vec<String>,
     }
-    impl<'a> Members<'a> {
+    impl<'a> Members {
+        fn is_namespace(&self, id: &IdentifierReference<'a>) -> bool {
+            id.reference_id.get().is_some_and(|rid| self.refs.contains(&rid))
+        }
         fn binding_key(&mut self, p: &BindingProperty<'a>) {
             if p.computed {
                 self.out.push(ALL.to_string());
@@ -361,19 +364,19 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    impl<'a> Visit<'a> for Members<'a> {
+    impl<'a> Visit<'a> for Members {
         fn visit_member_expression(&mut self, m: &MemberExpression<'a>) {
             match m {
                 MemberExpression::StaticMemberExpression(s) => {
-                    if let Expression::Identifier(o) = &s.object {
-                        if o.name == self.ns {
-                            self.out.push(s.property.name.to_string());
-                        }
+                if let Expression::Identifier(o) = &s.object {
+                    if self.is_namespace(o) {
+                        self.out.push(s.property.name.to_string());
                     }
+                }
                 }
                 MemberExpression::ComputedMemberExpression(c) => {
                     if let Expression::Identifier(o) = &c.object {
-                        if o.name == self.ns {
+                        if self.is_namespace(o) {
                             // `u["leaf"]` names one member; `u[key]` may touch any export.
                             match &c.expression {
                                 Expression::StringLiteral(s) => {
@@ -392,7 +395,7 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
             if let (BindingPattern::ObjectPattern(op), Some(Expression::Identifier(o))) =
                 (&d.id, &d.init)
             {
-                if o.name == self.ns {
+                if self.is_namespace(o) {
                     for p in &op.properties {
                         self.binding_key(p);
                     }
@@ -407,7 +410,19 @@ fn ns_members(path: &Path, src: &str, ns: &str) -> Result<Vec<String>, String> {
 
     let alloc = Allocator::default();
     let program = ast::parse(&alloc, path, src)?;
-    let mut v = Members { ns, out: Vec::new() };
+    let sem = SemanticBuilder::new().build(&program);
+    let scoping = sem.semantic.scoping();
+    // Resolve the module-level namespace binding once. Comparing names alone misclassifies
+    // parameters/locals that shadow it and can silently remove a real export from the bridge.
+    let refs = scoping
+        .symbol_ids()
+        .find(|sym| {
+            scoping.symbol_name(*sym) == ns
+                && scoping.symbol_scope_id(*sym) == scoping.root_scope_id()
+        })
+        .map(|sym| scoping.get_resolved_reference_ids(sym).iter().copied().collect())
+        .unwrap_or_default();
+    let mut v = Members { refs, out: Vec::new() };
     v.visit_program(&program);
     Ok(v.out)
 }
@@ -538,6 +553,55 @@ mod tests {
         let set = referenced(&files).unwrap();
         assert!(is_internal(&set, &files[0], "used"), "{set:?}");
         assert!(!is_internal(&set, &files[0], "untouched"), "{set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shadowed_namespace_does_not_hide_real_exports() {
+        let d = tmp("nsshadow");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function leaf(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import * as u from \"./util\";\n\
+             export function top(a: number): number {\n\
+               const inner = (u: { leaf: (n: number) => number }) => u.leaf(a);\n               return inner({ leaf: (n) => n });\n             }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(!is_internal(&set, &files[0], "leaf"), "a parameter shadow must not hide the export: {set:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shadowed_namespace_destructuring_does_not_hide_real_exports() {
+        let d = tmp("nsdestrshadow");
+        std::fs::write(
+            d.join("util.ts"),
+            "export function leaf(a: number): number { return a }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("api.ts"),
+            "import * as u from \"./util\";\n\
+             export function top(a: number): number {\n\
+               const inner = (u: { leaf: number }) => { const { leaf } = u; return leaf; };\n\
+               return a + inner({ leaf: 1 });\n             }\n",
+        )
+        .unwrap();
+        let files = vec![
+            std::fs::canonicalize(d.join("util.ts")).unwrap(),
+            std::fs::canonicalize(d.join("api.ts")).unwrap(),
+        ];
+        let set = referenced(&files).unwrap();
+        assert!(!is_internal(&set, &files[0], "leaf"), "a shadowed destructuring source must not hide the export: {set:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

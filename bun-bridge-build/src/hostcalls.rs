@@ -14,7 +14,7 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk, Visit};
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{ReferenceId, SemanticBuilder, SymbolId};
 
 use crate::ast;
 
@@ -48,20 +48,20 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 /// Names called in the file whose callee is a plain identifier
 #[derive(Default)]
 struct Called {
-    names: Vec<String>,
+    names: Vec<(String, Option<ReferenceId>)>,
 }
 
 impl<'a> Visit<'a> for Called {
     fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
         if let Expression::Identifier(id) = &e.callee {
-            self.names.push(id.name.to_string());
+            self.names.push((id.name.to_string(), id.reference_id.get()));
         }
         walk::walk_call_expression(self, e);
     }
 
     fn visit_tagged_template_expression(&mut self, e: &TaggedTemplateExpression<'a>) {
         if let Expression::Identifier(id) = &e.tag {
-            self.names.push(id.name.to_string());
+            self.names.push((id.name.to_string(), id.reference_id.get()));
         }
         walk::walk_tagged_template_expression(self, e);
     }
@@ -87,19 +87,130 @@ pub(crate) fn unresolved_names(path: &Path, src: &str) -> Result<HashSet<String>
     Ok(names)
 }
 
+/// Reference ids that resolve to host-provided names: unresolved globals plus ambient
+/// `declare` bindings. A same-named parameter/local has a different symbol and is excluded.
+fn host_reference_ids(path: &Path, src: &str) -> Result<HashSet<ReferenceId>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+    let sem = SemanticBuilder::new().build(&program);
+    let scoping = sem.semantic.scoping();
+    let mut refs: HashSet<ReferenceId> = scoping
+        .root_unresolved_references()
+        .values()
+        .flatten()
+        .copied()
+        .collect();
+    let mut ambient = HashSet::new();
+    for stmt in &program.body {
+        declare_symbols(stmt, &mut ambient);
+    }
+    for sym in ambient {
+        refs.extend(scoping.get_resolved_reference_ids(sym).iter().copied());
+    }
+    Ok(refs)
+}
+
+/// Top-level ambient names (`declare const/function`), which may be readonly globals rather than calls.
+pub(crate) fn ambient_names(path: &Path, src: &str) -> Result<HashSet<String>, String> {
+    let alloc = Allocator::default();
+    let program = ast::parse(&alloc, path, src)?;
+    let mut names = HashSet::new();
+    for stmt in &program.body {
+        declare_names(stmt, &mut names);
+    }
+    Ok(names)
+}
+
 /// Distinct host-implemented calls used by one file, sorted.
 pub fn required_host_calls(path: &Path, src: &str) -> Result<Vec<String>, String> {
     let alloc = Allocator::default();
     let program = ast::parse(&alloc, path, src)?;
+    // Populate reference ids on the same AST that `Called` visits.
+    let _sem = SemanticBuilder::new().build(&program);
 
     let mut called = Called::default();
     called.visit_program(&program);
     let hosty = unresolved_names(path, src)?;
+    let host_refs = host_reference_ids(path, src)?;
 
-    let mut out: Vec<String> = called.names.into_iter().filter(|n| hosty.contains(n)).collect();
+    let mut out: Vec<String> = called
+        .names
+        .into_iter()
+        .filter(|(name, rid)| hosty.contains(name) && rid.is_some_and(|rid| host_refs.contains(&rid)))
+        .map(|(name, _)| name)
+        .collect();
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+fn declare_symbols(stmt: &Statement<'_>, out: &mut HashSet<SymbolId>) {
+    match stmt {
+        Statement::VariableDeclaration(d) if d.declare => {
+            for decl in &d.declarations {
+                binding_symbols(&decl.id, out);
+            }
+        }
+        Statement::FunctionDeclaration(f) if f.declare => {
+            if let Some(Some(sym)) = f.id.as_ref().map(|id| id.symbol_id.get()) {
+                out.insert(sym);
+            }
+        }
+        Statement::ExportDeclaration(e) => declare_decl_symbols(&e.declaration, out),
+        Statement::ExportDefaultDeclaration(e) => {
+            if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &e.declaration {
+                if f.declare {
+                    if let Some(Some(sym)) = f.id.as_ref().map(|id| id.symbol_id.get()) {
+                        out.insert(sym);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn declare_decl_symbols(decl: &Declaration<'_>, out: &mut HashSet<SymbolId>) {
+    match decl {
+        Declaration::VariableDeclaration(d) if d.declare => {
+            for d in &d.declarations {
+                binding_symbols(&d.id, out);
+            }
+        }
+        Declaration::FunctionDeclaration(f) if f.declare => {
+            if let Some(Some(sym)) = f.id.as_ref().map(|id| id.symbol_id.get()) {
+                out.insert(sym);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn binding_symbols(p: &BindingPattern<'_>, out: &mut HashSet<SymbolId>) {
+    match p {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(sym) = id.symbol_id.get() {
+                out.insert(sym);
+            }
+        }
+        BindingPattern::ObjectPattern(o) => {
+            for prop in &o.properties {
+                binding_symbols(&prop.value, out);
+            }
+            if let Some(rest) = &o.rest {
+                binding_symbols(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in a.elements.iter().flatten() {
+                binding_symbols(el, out);
+            }
+            if let Some(rest) = &a.rest {
+                binding_symbols(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => binding_symbols(&a.left, out),
+    }
 }
 
 /// `declare const f` / `declare function f`: no runtime binding, so the host provides it
@@ -196,6 +307,14 @@ export function go(s: string): string {
 }
 "#;
         assert!(calls(src).is_empty(), "{:?}", calls(src));
+    }
+
+    #[test]
+    fn ambient_host_name_shadowed_by_parameter_is_not_a_host_call() {
+        let src = "declare const hostFn: (s: string) => string;\n\
+                    export function go(s: string): string {\n\
+                      const inner = (hostFn: (s: string) => string) => hostFn(s);\n                      return inner(s);\n                    }\n";
+        assert!(calls(src).is_empty(), "only the shadowed parameter call exists: {:?}", calls(src));
     }
 
     #[test]

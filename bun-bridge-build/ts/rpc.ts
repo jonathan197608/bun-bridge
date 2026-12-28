@@ -195,12 +195,23 @@ export class RpcEndpoint {
     if (this.closed) return Promise.reject(new RpcError("channel closed"));
     const ms = clampTimeout(timeoutMs);
     return new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new RpcError(`handshake timeout after ${ms}ms`)), ms);
-      (timer as any).unref?.(); // a pending waitReady() must not keep the child alive on EOF
-      this.readyWaiters.push((ok) => {
+      let settled = false;
+      let timedOut = false;
+      let timer: any;
+      const waiter = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        ok ? res() : rej(new RpcError("channel closed"));
-      });
+        const i = this.readyWaiters.indexOf(waiter);
+        if (i >= 0) this.readyWaiters.splice(i, 1);
+        ok ? res() : rej(new RpcError(timedOut ? `handshake timeout after ${ms}ms` : "channel closed"));
+      };
+      timer = setTimeout(() => {
+        timedOut = true;
+        waiter(false); // timed-out waiters must not accumulate until the peer eventually sends HI
+      }, ms);
+      (timer as any).unref?.(); // a pending waitReady() must not keep the child alive on EOF
+      this.readyWaiters.push(waiter);
     });
   }
 
@@ -628,6 +639,16 @@ export class RpcEndpoint {
     return this.callMi<T>(mi, params, timeoutMs, method);
   }
 
+  /** Reserve an id without replacing a pending call when the u32 counter wraps. */
+  private reserveId(): number {
+    for (let i = 0; i <= this.pending.size; i++) {
+      const id = this.nextId;
+      this.nextId = (this.nextId + 2) >>> 0;
+      if (!this.pending.has(id)) return id;
+    }
+    throw new RpcError("no free request id (pending table saturated)");
+  }
+
   /** Call by method index (for probing a missing peer mi in tests; business code should not call this) */
   callMi<T = any>(mi: number, params: any[] = [], timeoutMs?: number, label?: string): Promise<T> {
     const tag = label ?? `mi=${mi}`;
@@ -642,10 +663,9 @@ export class RpcEndpoint {
         );
       }
     }
-    // The wire id is u32; wrap here so pending keys always match the id encoded in the frame.
-    const id = this.nextId;
-    this.nextId = (this.nextId + 2) >>> 0;
     return new Promise<T>((res, rej) => {
+      // The wire id is u32; skip ids still pending after wrap instead of overwriting their callbacks.
+      const id = this.reserveId();
       // Clamp like Rust's cap_timeout (setTimeout overflows past 2^31-1 ms and fires immediately).
       const ms = clampTimeout(timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000);
       this.outInflight++;

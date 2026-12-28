@@ -819,6 +819,23 @@ impl Peer {
             .await
     }
 
+    /// Reserve a wire id without overwriting a still-pending call after the u32 counter wraps.
+    /// At most `pending.len() + 1` probes are needed: only that many ids of this parity can be occupied.
+    fn reserve_call_id(
+        &self,
+        otx: oneshot::Sender<Result<Out, RpcErr>>,
+    ) -> Result<u32, RpcErr> {
+        let mut pending = self.pending();
+        for _ in 0..=pending.len() {
+            let id = self.next_id.fetch_add(2, Ordering::Relaxed) as u32;
+            if !pending.contains_key(&(id as u64)) {
+                pending.insert(id as u64, otx);
+                return Ok(id);
+            }
+        }
+        Err(RpcErr::msg("no free request id (pending table saturated)"))
+    }
+
     async fn call_mi_inner(
         &self,
         mi: u16,
@@ -830,9 +847,8 @@ impl Peer {
         let timeout = cap_timeout(timeout);
         // ids: parent odd (1,3,5...), child even (2,4,6...); wrap in u32 so the pending key
         // always matches the truncated u32 `id` carried by the wire frame.
-        let id = (self.next_id.fetch_add(2, Ordering::Relaxed) as u32) as u64;
         let (otx, orx) = oneshot::channel();
-        self.pending().insert(id, otx);
+        let id = self.reserve_call_id(otx)? as u64;
         if let Err(e) = self
             .send_call(wire::KIND_REQ, mi, id as u32, &params, blobs)
             .await
@@ -1275,6 +1291,22 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn request_id_wrap_skips_pending_ids() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        peer.next_id.store(u32::MAX as u64 - 2, Ordering::Relaxed);
+        let (first_tx, _first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        assert_eq!(peer.reserve_call_id(first_tx).unwrap(), u32::MAX - 2);
+        let (last_tx, _last_rx) = oneshot::channel();
+        assert_eq!(peer.reserve_call_id(last_tx).unwrap(), u32::MAX);
+        // id 1 is still pending after wrap; the next reservation must skip it.
+        peer.pending().insert(1, second_tx);
+        let (third_tx, _third_rx) = oneshot::channel();
+        assert_eq!(peer.reserve_call_id(third_tx).unwrap(), 3);
+        assert_eq!(peer.pending_len(), 4);
+    }
 
     #[tokio::test]
     async fn default_timeout_saturates_without_u128_truncation() {

@@ -104,6 +104,8 @@ struct Collector<'a> {
     /// Local names destructured out of a namespace import (`const { leaf } = u`), which also must
     /// be checked when used as values even though they are lexical bindings.
     ns_bound: HashSet<String>,
+    /// Top-level `declare` names: readonly globals are valid value uses, while host functions still resolve as calls.
+    ambient: HashSet<String>,
 }
 
 impl<'a> Collector<'a> {
@@ -114,10 +116,19 @@ impl<'a> Collector<'a> {
     fn allow(&mut self, e: &Expression<'a>) {
         self.awaitable.insert(e.span().start);
     }
+
+    fn is_host_name(&self, name: &str) -> bool {
+        // A local/parameter binding wins over an ambient host declaration with the same name.
+        // Imports are deliberately absent from `scopes` and remain eligible for cross-file resolution.
+        self.host.contains(name) && !self.scopes.iter().any(|scope| scope.contains_key(name))
+    }
 }
 
 impl<'a> Visit<'a> for Collector<'a> {
     fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+        if f.declare {
+            return;
+        }
         let seg = &self.src[f.span.start as usize..(f.span.end as usize).min(self.src.len())];
         let idx = self.fns.len();
         self.fns.push(FnInfo {
@@ -220,7 +231,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             self.callee_spans.insert(callee_start);
             self.calls.push(CallSite {
                 file: self.file,
-                is_host: member.is_none() && dynamic_module.is_none() && self.host.contains(&name),
+                is_host: member.is_none() && dynamic_module.is_none() && self.is_host_name(&name),
                 name,
                 call_start: start,
                 callee_start,
@@ -266,7 +277,7 @@ impl<'a> Visit<'a> for Collector<'a> {
         let binding = self.scopes.iter().rev().find_map(|s| s.get(id.name.as_str()).copied());
         let check = match binding {
             Some(is_fn) => is_fn || self.ns_bound.contains(id.name.as_str()),
-            None => true, // imports and unresolved free identifiers
+            None => !self.ambient.contains(id.name.as_str()), // ambient readonly globals are valid values
         };
         if !self.callee_spans.contains(&id.span.start) && check {
             let line = line_of(self.src, id.span.start);
@@ -285,6 +296,12 @@ impl<'a> Visit<'a> for Collector<'a> {
     fn visit_await_expression(&mut self, e: &AwaitExpression<'a>) {
         self.awaited.insert(e.argument.span().start);
         walk::walk_await_expression(self, e);
+    }
+
+    fn visit_variable_declaration(&mut self, d: &VariableDeclaration<'a>) {
+        if !d.declare {
+            walk::walk_variable_declaration(self, d);
+        }
     }
 
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
@@ -495,7 +512,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             self.callee_spans.insert(id.span.start);
             self.calls.push(CallSite {
                 file: self.file,
-                is_host: self.host.contains(id.name.as_str()),
+                is_host: self.is_host_name(id.name.as_str()),
                 name: id.name.to_string(),
                 call_start: start,
                 callee_start: id.span.start,
@@ -621,6 +638,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             scopes: vec![HashMap::new()],
             decl_fn: false,
             ns_bound: ns_bound[i].clone(),
+            ambient: hostcalls::ambient_names(&paths[i], src)?,
         };
         c.visit_program(&program);
         let base = fns.len();
@@ -1468,6 +1486,29 @@ mod tests {
         std::fs::write(&p, src).unwrap();
         let paths = vec![std::fs::canonicalize(&p).unwrap()];
         plan(&paths, &[src.to_string()]).expect_err("must fail closed")
+    }
+
+    #[test]
+    fn ambient_readonly_global_value_use_is_not_a_host_value() {
+        let d = tmp("ambientvalue");
+        let src = "declare const CONFIG: { suffix: string };\n\
+                    const prefix = CONFIG.suffix;\n\
+                    export function f(s: string): string { return hostGet(s) + prefix; }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(p.changed[0]);
+        assert!(p.sources[0].contains("return await hostGet(s) + prefix"), "{}", p.sources[0]);
+    }
+
+    #[test]
+    fn ambient_host_name_shadowed_by_parameter_stays_sync() {
+        let d = tmp("ambientshadow");
+        let src = "declare const hostFn: (s: string) => string;\n\
+                    export function f(s: string): string {\n\
+                      const inner = (hostFn: (s: string) => string) => hostFn(s);\n\
+                      return inner(s);\n                    }\n";
+        let p = one(&d, "a.ts", src);
+        assert!(!p.changed[0], "a parameter call is not a host call: {}", p.sources[0]);
+        assert_eq!(p.awaits, 0);
     }
 
     #[test]
