@@ -23,8 +23,10 @@ pub const VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 64;
 
 pub struct Shm {
-    /// Own region is writable, peer region is read-only; `UnsafeCell` expresses that writes only touch the own region
-    map: UnsafeCell<MmapMut>,
+    /// Own region is writable, peer region is read-only. The mapping stays alive for the pointer's lifetime.
+    _map: UnsafeCell<MmapMut>,
+    /// Stable mapping base. Byte slices are built only for the disjoint own/peer slot regions.
+    base: *mut u8,
     slot_size: usize,
     slot_count: usize,
     own_off: usize,
@@ -37,12 +39,15 @@ pub struct Shm {
     free_set: Mutex<std::collections::HashSet<u32>>,
     /// Serializes multi-slot allocations so a per-class quota check cannot race with another sender
     alloc_lock: Mutex<()>,
+    /// Serializes writes through the safe `put` API, including repeated writes to the same slot.
+    write_lock: Mutex<()>,
     /// Identity (dev, ino) of the file this creator created, so cleanup never unlinks a replaced path
     fresh_ident: Option<(u64, u64)>,
 }
 
-// Safety: alloc_write touches only the region at own_off, view reads only the region at peer_off;
-// they never overlap, and free is guarded by a Mutex.
+// Safety: `_map` owns the allocation behind `base` for the lifetime of `Shm`. Safe APIs only form
+// byte slices inside the own or peer region, which never overlap. Writes are serialized by
+// `write_lock`, and allocation/free metadata is guarded by mutexes.
 unsafe impl Send for Shm {}
 unsafe impl Sync for Shm {}
 
@@ -310,8 +315,10 @@ impl Shm {
         // Written last: an existing arena with a live creator pid must never be reinitialized.
         map[32..36].copy_from_slice(&std::process::id().to_le_bytes());
 
+        let base = map.as_mut_ptr();
         let shm = Shm {
-            map: UnsafeCell::new(map),
+            _map: UnsafeCell::new(map),
+            base,
             slot_size,
             slot_count,
             own_off: a_off,
@@ -320,6 +327,7 @@ impl Shm {
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
             alloc_lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
             fresh_ident: ident,
         };
         fresh.disarm();
@@ -404,8 +412,10 @@ impl Shm {
             return Err(bad_shm("bad shm region layout"));
         }
 
+        let base = map.as_ptr() as *mut u8;
         Ok(Shm {
-            map: UnsafeCell::new(map),
+            _map: UnsafeCell::new(map),
+            base,
             slot_size,
             slot_count,
             own_off: b_off,
@@ -414,6 +424,7 @@ impl Shm {
             held: Mutex::new(Default::default()),
             free_set: Mutex::new((0..slot_count as u32).collect()),
             alloc_lock: Mutex::new(()),
+            write_lock: Mutex::new(()),
             fresh_ident: None,
         })
     }
@@ -481,8 +492,11 @@ impl Shm {
             return false;
         }
         let off = self.own_off + slot as usize * self.slot_size;
-        let map = unsafe { &mut *self.map.get() };
-        map[off..off + bytes.len()].copy_from_slice(bytes);
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Safety: the mapping outlives `self`; this range is in `self`'s own region. The write
+        // lock excludes every other `put` touching that region.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.base.add(off), bytes.len()) };
+        dst.copy_from_slice(bytes);
         true
     }
 
@@ -528,14 +542,39 @@ impl Shm {
             return None;
         }
         let off = self.peer_off + slot as usize * self.slot_size;
-        let map = unsafe { &*self.map.get() };
-        Some(&map[off..off + len as usize])
+        // Safety: the mapping outlives `self`; this range is in the peer region, which safe writes
+        // never touch. The returned borrow therefore cannot alias an active `put` write.
+        Some(unsafe { std::slice::from_raw_parts(self.base.add(off), len as usize) })
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_put_and_peer_view_use_disjoint_byte_borrows() {
+        let p = "/tmp/bb-shm-disjoint-borrows.shm";
+        let _ = std::fs::remove_file(p);
+        let shm = Shm::create(p, 64, 2).unwrap();
+        let peer = shm.view(0, 4).unwrap();
+        assert_eq!(peer, &[0, 0, 0, 0]);
+        std::thread::scope(|scope| {
+            for writer in 0..4u8 {
+                let shm = &shm;
+                scope.spawn(move || {
+                    for i in 0..1_000u32 {
+                        assert!(shm.put(0, &[writer; 4]));
+                        assert!(shm.put(1, &i.to_le_bytes()));
+                    }
+                });
+            }
+            for _ in 0..1_000 {
+                assert_eq!(peer, &[0, 0, 0, 0]);
+            }
+        });
+        let _ = std::fs::remove_file(p);
+    }
 
     #[test]
     fn remove_fresh_only_unlinks_its_own_inode() {

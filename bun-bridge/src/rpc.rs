@@ -134,6 +134,24 @@ pub fn blob_ref(idx: usize) -> Value {
     json!({ "bsend": idx })
 }
 
+/// JSON has no NaN/Infinity. Traverse iteratively so deeply nested values cannot overflow the stack.
+fn finite_json(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Number(n) => {
+                if !n.as_f64().is_some_and(f64::is_finite) {
+                    return false;
+                }
+            }
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Argument encoding: positional array -> (types, 8-byte value area, bytes to send out of band).
 /// Only five scalar kinds are allowed; stringify structured values before passing them.
 struct EncodedArgs {
@@ -414,15 +432,7 @@ impl Peer {
         if !wire::valid_global_name(&name) {
             return Err(RpcErr::msg(format!("invalid readonly global name: `{name}`")));
         }
-        fn finite(v: &serde_json::Value) -> bool {
-            match v {
-                serde_json::Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
-                serde_json::Value::Array(a) => a.iter().all(finite),
-                serde_json::Value::Object(o) => o.values().all(finite),
-                _ => true,
-            }
-        }
-        if !finite(&value) {
+        if !finite_json(&value) {
             return Err(RpcErr::msg(format!("non-finite number in readonly global `{name}`")));
         }
         let encoded = serde_json::to_vec(&value)
@@ -1291,6 +1301,22 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_json_handles_deep_values_iteratively() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut value = Value::Null;
+                for _ in 0..16_384 {
+                    value = Value::Array(vec![value]);
+                }
+                assert!(finite_json(&value));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn request_id_wrap_skips_pending_ids() {

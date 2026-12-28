@@ -211,12 +211,18 @@ export function validGlobalName(name: string): boolean {
 }
 
 function assertFiniteJson(v: any): void {
-  if (typeof v === "number") {
-    if (!Number.isFinite(v)) throw new Error("non-finite number in readonly global");
-  } else if (Array.isArray(v)) {
-    for (const x of v) assertFiniteJson(x);
-  } else if (v && typeof v === "object") {
-    for (const k of Object.keys(v)) assertFiniteJson(v[k]);
+  // Iterative: a peer can send a deeply nested (but size-bounded) JSON value, and recursive
+  // traversal would overflow the JS stack instead of failing the handshake cleanly.
+  const stack = [v];
+  while (stack.length) {
+    const value = stack.pop();
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) throw new Error("non-finite number in readonly global");
+    } else if (Array.isArray(value)) {
+      for (const x of value) stack.push(x);
+    } else if (value && typeof value === "object") {
+      for (const k of Object.keys(value)) stack.push(value[k]);
+    }
   }
 }
 
