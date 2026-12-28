@@ -626,6 +626,13 @@ impl Peer {
                 RpcErr::msg("strings/bytes require shared memory: set RPC_SHM")
             })?;
             let quota = class_quota(shm.slot_count());
+            if let Some(big) = e.blobs.iter().find(|b| b.len() > shm.slot_size()) {
+                return Err(RpcErr::bad_params(format!(
+                    "blob {} > slot {}: raise RPC_SHM_SLOT",
+                    big.len(),
+                    shm.slot_size()
+                )));
+            }
             if e.blobs.len() > quota {
                 // Otherwise alloc_slots can never succeed and the caller would hang until slot_wait.
                 return Err(RpcErr::bad_params(format!(
@@ -817,8 +824,15 @@ impl Peer {
         blobs: Vec<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Out, RpcErr> {
-        // Cap handshake with the caller's timeout too, or a slow/missing HI ignores it.
+        // One timeout budget covers both handshake and response wait; restarting the clock after HI
+        // would let a single call take up to twice the caller's timeout.
+        let timeout = cap_timeout(timeout);
+        let started = tokio::time::Instant::now();
         self.await_ready_with(timeout).await?;
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(RpcErr::msg(format!("timeout after {:?}: {method}", timeout)));
+        }
         let mi = self
             .idx
             .lock()
@@ -826,7 +840,7 @@ impl Peer {
             .get(method)
             .copied()
             .ok_or_else(|| RpcErr::msg(format!("method not in table: {method}")))?;
-        self.call_mi_inner(mi, params, blobs, timeout, method).await
+        self.call_mi_inner(mi, params, blobs, left, method).await
     }
 
     /// Call by method index (for probing a missing peer `mi` in tests; business code uses `call`)
@@ -1375,6 +1389,58 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("handshake timeout after 50ms"), "{}", err.message);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn call_timeout_covers_handshake_and_response_with_one_budget() {
+        let (peer, _rx) = Peer::new("test", 4, None, 1);
+        let hi = wire::build_hi(&[wire::SigEntry {
+            name: "m".into(),
+            params: String::new(),
+            ret: "v".into(),
+        }])
+        .unwrap();
+        let p = peer.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            p.dispatch(hi[4..].to_vec());
+        });
+        let started = tokio::time::Instant::now();
+        let err = peer
+            .call_with_timeout("m", json!([]), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("timeout after"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "handshake + response must share one 100ms budget, got {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_call_blob_reports_slot_limit() {
+        let path = "/tmp/bb-rpc-oversized-call-blob.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 8, 2).unwrap());
+        let (peer, _rx) = Peer::new("test", 4, Some(shm), 1);
+        let hi = wire::build_hi(&[wire::SigEntry {
+            name: "m".into(),
+            params: "y".into(),
+            ret: "v".into(),
+        }])
+        .unwrap();
+        peer.dispatch(hi[4..].to_vec());
+        let err = peer
+            .call_blob("m", json!([blob_ref(0)]), vec![vec![0u8; 16]])
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("blob 16 > slot 8: raise RPC_SHM_SLOT"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

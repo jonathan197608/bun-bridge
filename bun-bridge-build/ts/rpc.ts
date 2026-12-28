@@ -632,11 +632,16 @@ export class RpcEndpoint {
 
   // ---------------- send ----------------
   async call<T = any>(method: string, params: any[] = [], timeoutMs?: number): Promise<T> {
-    await this.awaitReady(timeoutMs ?? this.opts.defaultTimeoutMs ?? 20_000);
+    const ms = clampTimeout(timeoutMs ?? this.opts.defaultTimeoutMs ?? 20_000);
+    const started = Date.now();
+    await this.awaitReady(ms);
+    // One timeout budget covers handshake and response: restarting it after HI would allow 2x the caller's timeout.
+    const left = ms - (Date.now() - started);
+    if (left <= 0) throw new RpcError(`handshake timeout after ${ms}ms`);
     // A name missing from the negotiated table cannot go on the wire: reject locally, matching the peer's behavior
     const mi = this.idx.get(method);
     if (mi === undefined) throw new RpcError(`method not in table: ${method}`);
-    return this.callMi<T>(mi, params, timeoutMs, method);
+    return this.callMi<T>(mi, params, left, method);
   }
 
   /** Reserve an id without replacing a pending call when the u32 counter wraps. */
