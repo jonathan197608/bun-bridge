@@ -48,8 +48,12 @@ struct CallSite {
     name: String,
     /// Whole call expression span start (the key used by the await/rewrite checks)
     call_start: u32,
+    /// Whole call expression span end: where the closing `)` goes when parenthesized
+    call_end: u32,
     /// Callee start: where `await ` goes
     callee_start: u32,
+    /// `await` has lower precedence than member access, so a call used as a member object needs `(await ...)`.
+    paren: bool,
     line: usize,
     column: usize,
     caller: Option<usize>,
@@ -87,6 +91,8 @@ struct Collector<'a> {
     stack: Vec<usize>,
     /// Call expressions whose value is consumed in an awaitable position
     awaitable: HashSet<u32>,
+    /// Expression starts used as a member object, where an inserted `await` must be parenthesized
+    need_parens: HashSet<u32>,
     /// Call expressions already wrapped in `await`
     awaited: HashSet<u32>,
     /// Callee identifier positions, so a plain mention can be told apart from a call
@@ -115,6 +121,13 @@ impl<'a> Collector<'a> {
 
     fn allow(&mut self, e: &Expression<'a>) {
         self.awaitable.insert(e.span().start);
+    }
+
+    /// Mark an awaitable position where bare `await` would be parsed with the wrong precedence
+    /// (member access, optional chain) or rejected by the grammar (`**` left operand).
+    fn allow_paren(&mut self, e: &Expression<'a>) {
+        self.allow(e);
+        self.need_parens.insert(e.span().start);
     }
 
     fn is_host_name(&self, name: &str) -> bool {
@@ -234,7 +247,9 @@ impl<'a> Visit<'a> for Collector<'a> {
                 is_host: member.is_none() && dynamic_module.is_none() && self.is_host_name(&name),
                 name,
                 call_start: start,
+                call_end: e.span.end,
                 callee_start,
+                paren: self.need_parens.contains(&start),
                 line,
                 column,
                 caller: self.caller(),
@@ -366,7 +381,12 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_binary_expression(&mut self, b: &BinaryExpression<'a>) {
-        self.allow(&b.left);
+        // `await x ** y` is a SyntaxError in JS; the left operand of `**` must be parenthesized.
+        if b.operator == BinaryOperator::Exponential {
+            self.allow_paren(&b.left);
+        } else {
+            self.allow(&b.left);
+        }
         self.allow(&b.right);
         walk::walk_binary_expression(self, b);
     }
@@ -383,7 +403,7 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
-        self.allow(&m.object);
+        self.allow_paren(&m.object);
         if !self.callee_spans.contains(&m.property.span.start) {
             let obj = match &m.object {
                 Expression::Identifier(id) => id.name.to_string(),
@@ -406,7 +426,7 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_computed_member_expression(&mut self, m: &ComputedMemberExpression<'a>) {
-        self.allow(&m.object);
+        self.allow_paren(&m.object);
         self.allow(&m.expression);
         walk::walk_computed_member_expression(self, m);
     }
@@ -515,7 +535,9 @@ impl<'a> Visit<'a> for Collector<'a> {
                 is_host: self.is_host_name(id.name.as_str()),
                 name: id.name.to_string(),
                 call_start: start,
+                call_end: e.span.end,
                 callee_start: id.span.start,
+                paren: self.need_parens.contains(&start),
                 line,
                 column,
                 caller: self.caller(),
@@ -631,6 +653,7 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
             calls: Vec::new(),
             stack: Vec::new(),
             awaitable: HashSet::new(),
+            need_parens: HashSet::new(),
             awaited: HashSet::new(),
             callee_spans: HashSet::new(),
             value_uses: Vec::new(),
@@ -920,7 +943,12 @@ pub fn plan(paths: &[PathBuf], sources: &[String]) -> Result<Plan, String> {
         }
         for s in &calls {
             if s.file == i && s.needs_await && !s.awaited {
-                inserts.push((s.callee_start, "await "));
+                if s.paren {
+                    inserts.push((s.callee_start, "(await "));
+                    inserts.push((s.call_end, ")"));
+                } else {
+                    inserts.push((s.callee_start, "await "));
+                }
                 awaits += 1;
             }
         }
@@ -2069,6 +2097,36 @@ mod tests {
         assert!(p.sources[0].contains("async function f"), "{}", p.sources[0]);
         assert!(p.sources[0].contains("for (await hostInit(); false; await hostStep())"), "{}", p.sources[0]);
         assert_eq!(p.awaits, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn host_call_used_as_member_object_is_parenthesized() {
+        let d = tmp("memberobj");
+        let src = "export function f(m: string): any {\n\
+                     const a = hostGet(m).length;\n\
+                     const b = hostGet(m)[0];\n\
+                     const c = hostGet(m).trim();\n\
+                     const e = hostGet(m)?.length;\n\
+                     const g = hostGet(m) ** 2;\n\
+                     const h = 2 ** hostGet(m);\n\
+                     const k = hostTag`${m}`.length;\n\
+                     return [a, b, c, e, g, h, k];\n\
+                   }\n";
+        let p = one(&d, "a.ts", src);
+        let out = &p.sources[0];
+        for expected in [
+            "(await hostGet(m)).length",
+            "(await hostGet(m))[0]",
+            "(await hostGet(m)).trim()",
+            "(await hostGet(m))?.length",
+            "(await hostGet(m)) ** 2",
+            "2 ** await hostGet(m)",
+            "(await hostTag`${m}`).length",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+        assert_eq!(p.awaits, 7, "{out}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
