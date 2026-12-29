@@ -253,7 +253,7 @@ impl Build {
     /// Collect (file, naming base) pairs: recursive walk of the entry directory.
     ///
     /// The naming base is the directory itself, so `src/user/api.ts` becomes `user.api.<fn>`.
-    fn collect_files(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    fn collect_files(&self, exclude: Option<&Path>) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
         let dir = if self.dir.is_absolute() {
             self.dir.clone()
         } else {
@@ -263,8 +263,9 @@ impl Build {
             return Err(Error::NotDir(self.dir.display().to_string()));
         }
         let base = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+        let exclude_canon = exclude.map(canon);
         let mut files = Vec::new();
-        walk(&base, &mut files)?;
+        walk(&base, &mut files, exclude_canon.as_deref())?;
         files.sort();
         if files.is_empty() {
             return Err(Error::NoEntries);
@@ -278,13 +279,13 @@ impl Build {
     }
 
     fn run_inner(self, skip_compile: bool) -> Result<Artifact, Error> {
-        let files = self.collect_files()?;
         let out = self
             .out
             .clone()
             .or_else(|| std::env::var_os("OUT_DIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("target/bun-bridge"));
         std::fs::create_dir_all(&out)?;
+        let files = self.collect_files(Some(&out))?;
 
         // 1. Protocol runtime (matches the bun-bridge runtime version one to one, embedded as-is)
         write_runtime(&out)?;
@@ -483,27 +484,17 @@ impl Build {
 }
 
 /// Copy a source tree so the rewritten files keep working relative imports.
-/// Skips `dst` itself (an `out_dir` nested inside the source tree would otherwise recurse forever).
+/// Skips the `<out>` subtree (an `out_dir` nested inside the source tree would otherwise recurse forever),
+/// while preserving user sources living beside it.
 fn mirror_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
-    let src_c = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let dst_c = std::fs::canonicalize(dst).unwrap_or_else(|_| dst.to_path_buf());
-    // `out` may live under `src` (e.g. `src/generated`): skip the whole top-level branch.
-    let skip_name = dst_c.strip_prefix(&src_c).ok().and_then(|r| {
-        r.components()
-            .next()
-            .map(|c| c.as_os_str().to_os_string())
-    });
-    mirror_tree_inner(src, dst, skip_name.as_deref(), &dst_c)
+    // `dst` is `<out>/src`: skip the exact `<out>` subtree at any depth. Ancestor directories of
+    // `<out>` are still traversed so user sources living beside a nested `out_dir` are mirrored.
+    let out_c = canon(dst.parent().unwrap_or(dst));
+    mirror_tree_inner(src, dst, &out_c)
 }
 
-fn mirror_tree_inner(
-    src: &Path,
-    dst: &Path,
-    skip_name: Option<&std::ffi::OsStr>,
-    dst_c: &Path,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+fn mirror_tree_inner(src: &Path, dst: &Path, out_c: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let file_name = entry.file_name();
@@ -511,23 +502,23 @@ fn mirror_tree_inner(
         if name == "node_modules" || name == ".git" || name.starts_with('.') {
             continue;
         }
-        if skip_name == Some(file_name.as_os_str()) {
-            continue;
-        }
         let from = entry.path();
-        // Also guard against a symlink resolving inside the output directory.
-        if let Ok(canon_from) = std::fs::canonicalize(&from) {
-            if canon_from.starts_with(dst_c) {
-                continue;
-            }
+        // Also guards against a symlink resolving inside the output directory.
+        if canon(&from).starts_with(out_c) {
+            continue;
         }
         let to = dst.join(entry.file_name());
         // Use file_type() (no symlink follow), matching walk(): a symlink to an ancestor
         // would otherwise recurse forever and overflow the stack.
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            mirror_tree_inner(&from, &to, None, dst_c)?;
+            mirror_tree_inner(&from, &to, out_c)?;
         } else if ft.is_file() {
+            // Create directories lazily so traversing an ancestor of `<out>` never leaves empty
+            // output-path branches in the mirrored tree.
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             std::fs::copy(&from, &to)?;
         }
     }
@@ -661,7 +652,7 @@ fn manifest_root() -> PathBuf {
 }
 
 /// Recursive walk, depth first, sorted by name at every level (deterministic output)
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, exclude: Option<&Path>) -> std::io::Result<()> {
     let mut items: Vec<std::fs::DirEntry> = Vec::new();
     for e in std::fs::read_dir(dir)? {
         items.push(e?);
@@ -669,6 +660,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     items.sort_by_key(|e| e.file_name());
     for e in items {
         let p = e.path();
+        // A nested `out_dir` holds generated runtime sources: scanning them as business
+        // exports breaks incremental builds with duplicate names / unsupported signatures.
+        if let Some(ex) = exclude {
+            if canon(&p).starts_with(ex) {
+                continue;
+            }
+        }
         let ft = e.file_type()?;
         if ft.is_dir() {
             let name = e.file_name();
@@ -677,7 +675,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             if name == "node_modules" || name.starts_with('.') {
                 continue;
             }
-            walk(&p, out)?;
+            walk(&p, out, exclude)?;
         } else if ft.is_file() && is_source(&p) {
             out.push(p);
         }
@@ -775,6 +773,43 @@ mod tests {
         assert!(d.join("src/generated/src/a.ts").exists());
         assert!(d.join("src/generated/src/entry.ts").exists());
         assert!(!d.join("src/generated/src/generated").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mirror_tree_keeps_user_sources_beside_nested_out_dir() {
+        let d = std::env::temp_dir().join(format!("bb-mirror-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/generated/out/src")).unwrap();
+        std::fs::write(d.join("src/a.ts"), "export const A = 1;\n").unwrap();
+        std::fs::write(d.join("src/generated/api.ts"), "export const B = 2;\n").unwrap();
+        std::fs::write(d.join("src/generated/out/src/entry.ts"), "// generated\n").unwrap();
+        let dst = d.join("src/generated/out/src");
+        mirror_tree(&d.join("src"), &dst).unwrap();
+        assert!(d.join("src/generated/out/src/a.ts").exists());
+        assert!(d.join("src/generated/out/src/generated/api.ts").exists(), "user source beside nested out_dir must be mirrored");
+        assert!(!d.join("src/generated/out/src/generated/out").exists(), "nested out_dir must not recurse");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nested_out_dir_generated_files_are_not_scanned_as_entries() {
+        let d = std::env::temp_dir().join(format!("bb-nested-out-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(
+            d.join("src/api.ts"),
+            "declare function host(): number;\nexport function f(): number { return host(); }\n",
+        )
+        .unwrap();
+        let out = d.join("src/generated");
+        let art = Build::new(d.join("src")).out_dir(&out).generate_only().unwrap();
+        assert_eq!(art.methods.len(), 1, "generated runtime must not be scanned: {:?}", art.methods);
+        assert!(out.join("wire.ts").exists());
+        assert!(out.join("src/api.ts").exists());
+        // Second build now sees the generated runtime inside src/, which must still be excluded.
+        let art2 = Build::new(d.join("src")).out_dir(&out).generate_only().unwrap();
+        assert_eq!(art2.methods.len(), 1, "incremental build scanned generated runtime: {:?}", art2.methods);
         let _ = std::fs::remove_dir_all(&d);
     }
 
