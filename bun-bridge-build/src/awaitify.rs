@@ -2185,4 +2185,26 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn awaited_call_inside_optional_chain_is_parenthesized() {
+        let d = tmp("optchain");
+        let src = "export function f(m: string): any {\n\
+                     const a = hostGet(m)?.();\n\
+                     const b = hostGet(m)?.[0];\n\
+                     const c = hostGet(m)?.trim();\n\
+                     return [a, b, c];\n\
+                   }\n";
+        let p = one(&d, "a.ts", src);
+        let out = &p.sources[0];
+        for expected in [
+            "(await hostGet(m))?.()",
+            "(await hostGet(m))?.[0]",
+            "(await hostGet(m))?.trim()",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
+        assert_eq!(p.awaits, 3, "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

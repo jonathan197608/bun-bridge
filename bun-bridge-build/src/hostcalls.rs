@@ -28,21 +28,29 @@ const BUILTINS: &[&str] = &[
     "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError",
     "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol",
     "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array",
-    "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI", "decodeURIComponent",
-    "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis", "isFinite", "isNaN",
-    "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
+    "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "WebAssembly", "decodeURI",
+    "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis",
+    "isFinite", "isNaN", "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
     // node / bun runtime
     "Bun", "Buffer", "Deno", "process", "require", "module", "exports", "__dirname", "__filename",
     "clearImmediate",
     // web platform
     "AbortController", "AbortSignal", "Blob", "BroadcastChannel", "ByteLengthQueuingStrategy",
-    "CompressionStream", "CountQueuingStrategy", "Crypto", "CryptoKey", "DOMException",
-    "DecompressionStream", "Event", "EventSource", "EventTarget", "File", "FileReader", "FormData",
-    "Headers", "MessageChannel", "MessagePort", "Performance", "ReadableStream", "Request",
-    "Response", "TextDecoder", "TextDecoderStream", "TextEncoder", "TextEncoderStream",
-    "TransformStream", "URL", "URLSearchParams", "WebSocket", "WritableStream", "atob", "btoa",
-    "clearInterval", "clearTimeout", "console", "crypto", "fetch", "navigator", "performance",
-    "queueMicrotask", "reportError", "setImmediate", "setInterval", "setTimeout",
+    "CloseEvent", "CompressionStream", "CountQueuingStrategy", "Crypto", "CryptoKey",
+    "CustomEvent", "DOMException", "DecompressionStream", "ErrorEvent", "Event", "EventSource",
+    "EventTarget", "File", "FileReader", "FormData", "Headers", "MessageChannel", "MessageEvent",
+    "MessagePort", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+    "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming",
+    "PerformanceServerTiming", "PerformanceTiming", "ReadableByteStreamController",
+    "ReadableStream", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "Request", "Response",
+    "SubtleCrypto", "TextDecoder", "TextDecoderStream", "TextEncoder", "TextEncoderStream",
+    "TransformStream", "TransformStreamDefaultController", "URL", "URLPattern",
+    "URLSearchParams", "WebSocket", "Worker", "WritableStream",
+    "WritableStreamDefaultController", "WritableStreamDefaultWriter", "addEventListener", "atob",
+    "btoa", "clearInterval", "clearTimeout", "console", "crypto", "dispatchEvent", "fetch",
+    "navigator", "performance", "postMessage", "queueMicrotask", "removeEventListener",
+    "reportError", "self", "setImmediate", "setInterval", "setTimeout",
 ];
 
 /// Is this identifier a built-in the runtime already provides?
@@ -396,6 +404,37 @@ export function go(buf: ArrayBuffer): number {
   Atomics.store(new Int32Array(shared), 0, 1);
   clearImmediate(setImmediate(() => {}));
   return AggregateError.length + v.byteLength + (typeof DOMException === "function" ? 1 : 0);
+}
+"#;
+        assert!(calls(src).is_empty(), "unexpected host calls: {:?}", calls(src));
+        let names = unresolved_names(&PathBuf::from("a.ts"), src).unwrap();
+        assert!(names.is_empty(), "unexpected unresolved globals: {names:?}");
+    }
+
+    #[test]
+    fn bun_web_globals_are_not_host_calls() {
+        let src = r#"
+export function go(url: string): number {
+  const evt = new CustomEvent("ping");
+  const pat = new URLPattern({ pathname: "/a/*" });
+  const wasm = WebAssembly.validate(new Uint8Array([0, 97, 115, 109]));
+  addEventListener("x", () => {});
+  removeEventListener("x", () => {});
+  dispatchEvent(evt);
+  postMessage("ok");
+  return Number(pat) + Number(wasm) + (typeof PerformanceObserver === "function" ? 1 : 0)
+    + (typeof MessageEvent === "function" ? 1 : 0)
+    + (typeof CloseEvent === "function" ? 1 : 0)
+    + (typeof ErrorEvent === "function" ? 1 : 0)
+    + (typeof SubtleCrypto === "function" ? 1 : 0)
+    + (typeof Worker === "function" ? 1 : 0)
+    + (typeof PerformanceEntry === "function" ? 1 : 0)
+    + (typeof PerformanceMark === "function" ? 1 : 0)
+    + (typeof PerformanceMeasure === "function" ? 1 : 0)
+    + (typeof ReadableByteStreamController === "function" ? 1 : 0)
+    + (typeof TransformStreamDefaultController === "function" ? 1 : 0)
+    + (typeof WritableStreamDefaultWriter === "function" ? 1 : 0)
+    + (typeof self === "object" ? 1 : 0);
 }
 "#;
         assert!(calls(src).is_empty(), "unexpected host calls: {:?}", calls(src));
