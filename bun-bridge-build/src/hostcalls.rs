@@ -27,13 +27,19 @@ const BUILTINS: &[&str] = &[
     "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Iterator", "Intl", "JSON",
     "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError",
     "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol",
-    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array",
-    "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "WebAssembly", "decodeURI",
-    "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis",
-    "isFinite", "isNaN", "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
+    "ShadowRealm", "SyntaxError", "Temporal", "TypeError", "URIError", "Uint16Array",
+    "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet",
+    "WebAssembly", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape",
+    "eval", "globalThis", "isFinite", "isNaN", "parseFloat", "parseInt", "structuredClone",
+    "unescape", "undefined",
     // node / bun runtime
-    "Bun", "Buffer", "Deno", "process", "require", "module", "exports", "__dirname", "__filename",
-    "clearImmediate",
+    "BuildError", "BuildMessage", "Bun", "Buffer", "Deno", "HTMLRewriter", "ResolveError",
+    "ResolveMessage", "__dirname", "__filename", "assert", "async_hooks", "buffer",
+    "child_process", "clearImmediate", "cluster", "constants", "dgram", "diagnostics_channel",
+    "dns", "domain", "events", "exports", "ffi", "fs", "global", "http", "http2", "https",
+    "inspector", "jsc", "module", "net", "os", "path", "perf_hooks", "process", "punycode",
+    "querystring", "readline", "require", "sqlite", "stream", "string_decoder", "sys", "timers",
+    "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
     // web platform
     "AbortController", "AbortSignal", "Blob", "BroadcastChannel", "ByteLengthQueuingStrategy",
     "CloseEvent", "CompressionStream", "CountQueuingStrategy", "Crypto", "CryptoKey",
@@ -48,9 +54,10 @@ const BUILTINS: &[&str] = &[
     "TransformStream", "TransformStreamDefaultController", "URL", "URLPattern",
     "URLSearchParams", "WebSocket", "Worker", "WritableStream",
     "WritableStreamDefaultController", "WritableStreamDefaultWriter", "addEventListener", "atob",
-    "btoa", "clearInterval", "clearTimeout", "console", "crypto", "dispatchEvent", "fetch",
-    "navigator", "performance", "postMessage", "queueMicrotask", "removeEventListener",
-    "reportError", "self", "setImmediate", "setInterval", "setTimeout",
+    "alert", "btoa", "clearInterval", "clearTimeout", "confirm", "console", "crypto",
+    "dispatchEvent", "fetch", "navigator", "onerror", "onmessage", "performance", "postMessage",
+    "prompt", "queueMicrotask", "removeEventListener", "reportError", "self", "setImmediate",
+    "setInterval", "setTimeout",
 ];
 
 /// Is this identifier a built-in the runtime already provides?
@@ -404,6 +411,26 @@ export function go(buf: ArrayBuffer): number {
   Atomics.store(new Int32Array(shared), 0, 1);
   clearImmediate(setImmediate(() => {}));
   return AggregateError.length + v.byteLength + (typeof DOMException === "function" ? 1 : 0);
+}
+"#;
+        assert!(calls(src).is_empty(), "unexpected host calls: {:?}", calls(src));
+        let names = unresolved_names(&PathBuf::from("a.ts"), src).unwrap();
+        assert!(names.is_empty(), "unexpected unresolved globals: {names:?}");
+    }
+
+    #[test]
+    fn remaining_bun_runtime_globals_are_not_host_calls() {
+        let src = r#"
+export function go(x: boolean): string {
+  assert(x);
+  const t = Temporal.Now.plainDateTimeISO().toString();
+  const f = fs.readFileSync;
+  const h = HTMLRewriter;
+  const s = sqlite;
+  const a = alert;
+  const p = path.join("a", "b");
+  const b = BuildError;
+  return t + p + String(Number(!!f) + Number(!!h) + Number(!!s) + Number(!!a) + Number(!!b));
 }
 "#;
         assert!(calls(src).is_empty(), "unexpected host calls: {:?}", calls(src));
