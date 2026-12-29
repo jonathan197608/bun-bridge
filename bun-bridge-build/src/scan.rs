@@ -650,6 +650,25 @@ fn regex_end(b: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Does `(` at `open` follow a control-flow keyword (`if`, `while`, `for`, `switch`, `catch`, `with`)?
+/// A `)` closing such a header leaves the parser at a statement boundary, where `/` starts a regex
+/// literal rather than division (`if (x) /export function ghost(){} /.test(x)` must not leak exports).
+fn control_keyword_before(b: &[u8], open: usize) -> bool {
+    let mut end = open;
+    while end > 0 && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    for kw in [&b"if"[..], b"while", b"for", b"switch", b"catch", b"with"] {
+        if end >= kw.len() && &b[end - kw.len()..end] == kw {
+            let before = end - kw.len();
+            if before == 0 || !is_ident_byte(b[before - 1]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Blank out comments, strings, template literals and regex literals (keeping length and newlines).
 /// Template interpolations (`${...}`) are scanned as code, so nested backticks cannot end the outer
 /// literal early and leak string content into the export scanner.
@@ -660,6 +679,8 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
     let mut last = b';'; // statement boundary: a leading `/` can start a regex
     let mut last2 = b' ';
     let mut brace_depth = 0usize;
+    // Whether each open `(` closes a control-flow header (statement boundary) or an expression.
+    let mut paren_control: Vec<bool> = Vec::new();
     // Brace depth before each active `${`; returning to that depth resumes template text.
     let mut template_braces: Vec<usize> = Vec::new();
     let mut in_template = false;
@@ -757,6 +778,21 @@ pub(crate) fn strip_comments_and_strings(src: &str) -> String {
                 in_template = true;
                 last2 = last;
                 last = b'`';
+                i += 1;
+            }
+            b'(' => {
+                out[i] = b'(';
+                paren_control.push(control_keyword_before(b, i));
+                last2 = last;
+                last = b'(';
+                i += 1;
+            }
+            b')' => {
+                out[i] = b')';
+                let control = paren_control.pop().unwrap_or(false);
+                last2 = last;
+                // A control-flow header's `)` is followed by a statement, not an operand.
+                last = if control { b';' } else { b')' };
                 i += 1;
             }
             b'{' => {
@@ -1029,5 +1065,32 @@ export function real(a: number): number { return a; }
         assert!(!clean.contains("export function ghost"), "{clean}");
         assert!(!clean.contains("export function phantom"), "{clean}");
         assert!(clean.contains("export function real"), "{clean}");
+    }
+
+    #[test]
+    fn regex_after_control_header_is_blanked() {
+        let src = r#"
+export function f(x: string): boolean {
+  if (x) /export function ghost(): number { return 1 }/.test(x);
+  while (x) /export const phantom = (a: number) => a/.test(x);
+  return true;
+}
+"#;
+        let got = scan_source(src, "t.ts").unwrap();
+        let names: Vec<_> = got.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["f"], "{got:?}");
+        let clean = strip_comments_and_strings(src);
+        assert_eq!(clean.len(), src.len());
+        assert!(!clean.contains("ghost"), "{clean}");
+        assert!(!clean.contains("phantom"), "{clean}");
+    }
+
+    #[test]
+    fn division_after_call_parens_is_not_blanked() {
+        let src = "export function f(n: number): number { return half(n) / 2; }\n";
+        let clean = strip_comments_and_strings(src);
+        assert_eq!(clean.len(), src.len());
+        assert!(clean.contains("half(n) / 2"), "{clean}");
+        assert_eq!(scan_source(src, "t.ts").unwrap()[0].name, "f");
     }
 }
