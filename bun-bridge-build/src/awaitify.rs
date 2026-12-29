@@ -362,6 +362,13 @@ impl<'a> Visit<'a> for Collector<'a> {
         walk::walk_return_statement(self, s);
     }
 
+    fn visit_throw_statement(&mut self, s: &ThrowStatement<'a>) {
+        // `throw await host(x);` is legal in an async function; member/optional-chain
+        // precedence on the thrown expression is handled by the expression visitors.
+        self.allow(&s.argument);
+        walk::walk_throw_statement(self, s);
+    }
+
     fn visit_if_statement(&mut self, s: &IfStatement<'a>) {
         self.allow(&s.test);
         walk::walk_if_statement(self, s);
@@ -2205,6 +2212,21 @@ mod tests {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }
         assert_eq!(p.awaits, 3, "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn host_call_in_throw_statement_is_awaited() {
+        let d = tmp("throwstmt");
+        let src = "export function f(m: string): never {\n\
+                     if (m) throw hostGet(m);\n\
+                     throw hostGet(m).message;\n\
+                   }\n";
+        let p = one(&d, "a.ts", src);
+        let out = &p.sources[0];
+        assert!(out.contains("throw await hostGet(m);"), "{out}");
+        assert!(out.contains("throw (await hostGet(m)).message;"), "{out}");
+        assert_eq!(p.awaits, 2, "{out}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
