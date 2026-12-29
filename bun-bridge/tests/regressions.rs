@@ -3,19 +3,16 @@
 use bun_bridge::{handler, methods, rpc::{Out, Peer}, shm::Shm, wire};
 use serde_json::json;
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 #[tokio::test]
 async fn child_eof_ends_handshake_immediately() {
-    let script = "/tmp/bb-regress-eof.sh";
-    std::fs::write(script, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let mut cfg = bun_bridge::BridgeConfig::default();
-    cfg.child = script.into();
+    cfg.child = "/bin/sh".into();
+    cfg.args = vec!["-c".into(), "exit 0".into()];
     cfg.shm_path = Some("/tmp/bb-regress-eof.shm".into());
     cfg.timeout = Duration::from_secs(10);
     let bridge = bun_bridge::Bridge::start_with(cfg).await.unwrap();
@@ -308,18 +305,15 @@ async fn drop_kills_stubborn_child_after_grace() {
 #[cfg(unix)]
 #[tokio::test]
 async fn shm_failure_does_not_tell_child_to_join() {
-    let script = "/tmp/bb-regress-env.sh";
     let out = "/tmp/bb-regress-env.txt";
     let shm = "/tmp/bb-regress-env.shm";
     let _ = std::fs::remove_file(out);
-    std::fs::write(
-        script,
-        format!("#!/bin/sh\nprintf 'JOIN=%s\\n' \"$RPC_SHM_JOIN\" > {out}\ncat >/dev/null\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cfg = bun_bridge::BridgeConfig::default();
-    cfg.child = script.into();
+    cfg.child = "/bin/sh".into();
+    cfg.args = vec![
+        "-c".into(),
+        format!("printf 'JOIN=%s\\n' \"$RPC_SHM_JOIN\" > {out}\ncat >/dev/null"),
+    ];
     cfg.shm_path = Some(shm.into());
     cfg.shm_slot = 0; // forces Shm::create to fail
     cfg.shm_count = 4;
@@ -327,7 +321,6 @@ async fn shm_failure_does_not_tell_child_to_join() {
     drop(bridge);
     let seen = std::fs::read_to_string(out).unwrap();
     assert_eq!(seen.trim(), "JOIN=", "child must not be told to join a nonexistent arena: {seen:?}");
-    let _ = std::fs::remove_file(script);
     let _ = std::fs::remove_file(out);
     let _ = std::fs::remove_file(shm);
 }
@@ -662,15 +655,13 @@ async fn args_frame_with_trailing_bytes_is_rejected() {
 #[cfg(unix)]
 #[tokio::test]
 async fn setup_panic_does_not_spawn_child() {
-    let script = "/tmp/bb-regress-setup-panic.sh";
     let flag = "/tmp/bb-regress-setup-panic.flag";
     let shm = "/tmp/bb-regress-setup-panic.shm";
     let _ = std::fs::remove_file(flag);
     let _ = std::fs::remove_file(shm);
-    std::fs::write(script, format!("#!/bin/sh\ntouch {flag}\n")).unwrap();
-    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cfg = bun_bridge::BridgeConfig::default();
-    cfg.child = script.into();
+    cfg.child = "/bin/sh".into();
+    cfg.args = vec!["-c".into(), format!("touch {flag}")];
     cfg.shm_path = Some(shm.into());
     cfg.shm_slot = 1024;
     cfg.shm_count = 4;
@@ -680,7 +671,6 @@ async fn setup_panic_does_not_spawn_child() {
         .expect("setup panic must be returned as an error");
     assert!(err.to_string().contains("setup panicked"), "{err}");
     assert!(!std::path::Path::new(flag).exists(), "child must not be spawned before setup succeeds");
-    let _ = std::fs::remove_file(script);
     let _ = std::fs::remove_file(shm);
 }
 
