@@ -124,10 +124,30 @@ impl<'a> Collector<'a> {
     }
 
     /// Mark an awaitable position where bare `await` would be parsed with the wrong precedence
-    /// (member access, optional chain) or rejected by the grammar (`**` left operand).
+    /// (member access, optional chain, call/tag/constructor callee) or rejected by the grammar
+    /// (`**` left operand).
     fn allow_paren(&mut self, e: &Expression<'a>) {
         self.allow(e);
         self.need_parens.insert(e.span().start);
+    }
+
+    /// A call/tagged-template used as a callee, tag or constructor needs `(await ...)`: bare
+    /// `await f(x)(y)` binds `await` to the outer call and would try to invoke the Promise.
+    fn allow_paren_callee(&mut self, e: &Expression<'a>) {
+        let mut cur = e;
+        while let Expression::ParenthesizedExpression(p) = cur {
+            cur = &p.expression;
+        }
+        if matches!(
+            cur,
+            Expression::CallExpression(_)
+                | Expression::TaggedTemplateExpression(_)
+                | Expression::ChainExpression(_)
+        ) {
+            // Keep the outer span when the source already has parentheses around `cur`, so the
+            // inserted parens do not double up (`new (await f())()` instead of `new ((await f()))()`).
+            self.allow_paren(e);
+        }
     }
 
     fn is_host_name(&self, name: &str) -> bool {
@@ -262,6 +282,7 @@ impl<'a> Visit<'a> for Collector<'a> {
             });
         }
         // `f(await host(x))` is legal, and every host call gets its own await
+        self.allow_paren_callee(&e.callee);
         for a in &e.arguments {
             if let Some(x) = a.as_expression() {
                 self.allow(x);
@@ -501,6 +522,7 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_new_expression(&mut self, e: &NewExpression<'a>) {
+        self.allow_paren_callee(&e.callee);
         for a in &e.arguments {
             if let Some(x) = a.as_expression() {
                 self.allow(x);
@@ -524,6 +546,7 @@ impl<'a> Visit<'a> for Collector<'a> {
     }
 
     fn visit_tagged_template_expression(&mut self, e: &TaggedTemplateExpression<'a>) {
+        self.allow_paren_callee(&e.tag);
         if let Expression::Identifier(id) = &e.tag {
             let start = e.span.start;
             let before = &self.src[..start as usize];
@@ -2127,6 +2150,39 @@ mod tests {
             assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
         }
         assert_eq!(p.awaits, 7, "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn async_call_used_as_call_callee_is_parenthesized() {
+        let d = tmp("callcallee");
+        let src = "const getTag = async (k: string): Promise<any> => {\n\
+                     const s = hostGet(k);\n\
+                     return (t: any) => s + t[0];\n\
+                   };\n\
+                   const makeCtor = async (k: string): Promise<any> => {\n\
+                     const s = hostGet(k);\n\
+                     return class { value = s.length; };\n\
+                   };\n\
+                   const make = async (k: string): Promise<(x: number) => number> => {\n\
+                     const s = hostGet(k);\n\
+                     return (x: number) => x + s.length;\n\
+                   };\n\
+                   export function f(m: string): any {\n\
+                     const a = make(m)(1);\n\
+                     const b = getTag(m)`x`;\n\
+                     const c = new (makeCtor(m))();\n\
+                     return [a, b, c];\n\
+                   }\n";
+        let p = one(&d, "a.ts", src);
+        let out = &p.sources[0];
+        for expected in [
+            "const a = (await make(m))(1);",
+            "const b = (await getTag(m))`x`;",
+            "const c = new (await makeCtor(m))();",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
