@@ -786,6 +786,11 @@ impl Peer {
             let mut rx = self.ready_rx.clone();
             let fut = self.slot_notify.notified();
             tokio::pin!(fut);
+            // Register the waiter before checking availability: `notify_waiters()` only wakes
+            // waiters already registered, and `notified()` does not register until polled.
+            // Without `enable()`, a release between the check below and the first poll is lost
+            // and the caller sleeps until the deadline even though a slot is free.
+            fut.as_mut().enable();
             let now_ok = shm.free_count() >= need
                 && quota.saturating_sub(shm.held_count(Some(is_req))) >= need;
             if now_ok || *rx.borrow() == 2 {
@@ -1468,6 +1473,48 @@ mod tests {
         assert!(rx.try_recv().is_err(), "timed-out call must not enqueue a REQ");
         assert_eq!(shm.free_count(), 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slot_waiter_does_not_miss_a_release_wakeup() {
+        let path = "/tmp/bb-rpc-slot-wakeup.shm";
+        let _ = std::fs::remove_file(path);
+        let shm = Arc::new(Shm::create(path, 64, 2).unwrap());
+        let (peer, _rx) = Peer::new("test", 4, Some(shm.clone()), 1);
+        for _ in 0..500 {
+            let held = shm.alloc(1).unwrap();
+            let p = peer.clone();
+            let waiter = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                p.alloc_slots(&[b"x".to_vec()], true, deadline).await
+            });
+            tokio::task::yield_now().await;
+            shm.release_tagged(held, "test.ack");
+            peer.slot_notify.notify_waiters();
+            let got = waiter.await.unwrap();
+            assert!(
+                got.is_some(),
+                "slot was available but waiter timed out on a lost wakeup"
+            );
+            for (slot, _) in got.unwrap() {
+                shm.release_tagged(slot, "test.finish");
+            }
+        }
+        assert_eq!(shm.free_count(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn enabled_notify_waiter_cannot_miss_notify_waiters() {
+        let notify = tokio::sync::Notify::new();
+        let waiter = notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        notify.notify_waiters();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), waiter).await.is_ok(),
+            "registering before the check must make notify_waiters observable"
+        );
     }
 
     #[tokio::test]
