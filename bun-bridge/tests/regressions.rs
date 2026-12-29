@@ -264,15 +264,15 @@ async fn error_and_none_responses_still_ack_their_slot() {
 #[cfg(unix)]
 #[tokio::test]
 async fn drop_waits_for_graceful_child_exit() {
-    let script = "/tmp/bb-regress-graceful.sh";
     let flag = "/tmp/bb-regress-graceful.flag";
     let shm = "/tmp/bb-regress-graceful.shm";
     let _ = std::fs::remove_file(flag);
     let _ = std::fs::remove_file(shm);
-    std::fs::write(script, format!("#!/bin/sh\ncat >/dev/null\necho exited > {flag}\n")).unwrap();
-    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Invoke the shell directly instead of a fixed shebang script: on Linux a stale
+    // process holding the script fd makes exec fail with ETXTBSY ("Text file busy").
     let mut cfg = bun_bridge::BridgeConfig::default();
-    cfg.child = script.into();
+    cfg.child = "/bin/sh".into();
+    cfg.args = vec!["-c".into(), format!("cat >/dev/null; echo exited > {flag}")];
     cfg.shm_path = Some(shm.into());
     cfg.shm_slot = 1024;
     cfg.shm_count = 8;
@@ -287,13 +287,13 @@ async fn drop_waits_for_graceful_child_exit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn drop_kills_stubborn_child_after_grace() {
-    let script = "/tmp/bb-regress-stubborn.sh";
     let shm = "/tmp/bb-regress-stubborn.shm";
     let _ = std::fs::remove_file(shm);
-    std::fs::write(script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // No shebang script: a lingering child from an earlier run can hold its fd open and
+    // make spawn fail with ETXTBSY on Linux even after the file is rewritten.
     let mut cfg = bun_bridge::BridgeConfig::default();
-    cfg.child = script.into();
+    cfg.child = "/bin/sh".into();
+    cfg.args = vec!["-c".into(), "exec sleep 30".into()];
     cfg.shm_path = Some(shm.into());
     cfg.shm_slot = 1024;
     cfg.shm_count = 8;
