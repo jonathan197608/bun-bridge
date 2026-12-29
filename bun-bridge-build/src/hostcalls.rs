@@ -21,23 +21,28 @@ use crate::ast;
 /// JS / Bun / web globals: calling them is not a host call. Members (`x.trim()`) never reach here.
 const BUILTINS: &[&str] = &[
     // language
-    "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "Date",
-    "Error", "EvalError", "FinalizationRegistry", "Float32Array", "Float64Array", "Function",
-    "Infinity", "Int16Array", "Int32Array", "Int8Array", "Intl", "JSON", "Map", "Math", "NaN",
-    "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp",
-    "Set", "String", "Symbol", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
-    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI",
-    "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis",
-    "isFinite", "isNaN", "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
+    "AggregateError", "Array", "ArrayBuffer", "AsyncDisposableStack", "Atomics", "BigInt",
+    "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date", "DisposableStack", "Error",
+    "EvalError", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array",
+    "Function", "Infinity", "Int16Array", "Int32Array", "Int8Array", "Iterator", "Intl", "JSON",
+    "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError",
+    "Reflect", "RegExp", "Set", "SharedArrayBuffer", "String", "SuppressedError", "Symbol",
+    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array",
+    "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "decodeURI", "decodeURIComponent",
+    "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis", "isFinite", "isNaN",
+    "parseFloat", "parseInt", "structuredClone", "unescape", "undefined",
     // node / bun runtime
     "Bun", "Buffer", "Deno", "process", "require", "module", "exports", "__dirname", "__filename",
+    "clearImmediate",
     // web platform
-    "AbortController", "AbortSignal", "Blob", "CompressionStream", "Crypto", "CryptoKey",
+    "AbortController", "AbortSignal", "Blob", "BroadcastChannel", "ByteLengthQueuingStrategy",
+    "CompressionStream", "CountQueuingStrategy", "Crypto", "CryptoKey", "DOMException",
     "DecompressionStream", "Event", "EventSource", "EventTarget", "File", "FileReader", "FormData",
     "Headers", "MessageChannel", "MessagePort", "Performance", "ReadableStream", "Request",
-    "Response", "TextDecoder", "TextEncoder", "TransformStream", "URL", "URLSearchParams",
-    "WebSocket", "WritableStream", "atob", "btoa", "clearInterval", "clearTimeout", "console",
-    "crypto", "fetch", "performance", "queueMicrotask", "setImmediate", "setInterval", "setTimeout",
+    "Response", "TextDecoder", "TextDecoderStream", "TextEncoder", "TextEncoderStream",
+    "TransformStream", "URL", "URLSearchParams", "WebSocket", "WritableStream", "atob", "btoa",
+    "clearInterval", "clearTimeout", "console", "crypto", "fetch", "navigator", "performance",
+    "queueMicrotask", "reportError", "setImmediate", "setInterval", "setTimeout",
 ];
 
 /// Is this identifier a built-in the runtime already provides?
@@ -380,5 +385,21 @@ export function 跑(): number { return 记录(1); }
     fn tagged_template_is_a_host_call() {
         let src = "export function top(k: string): string { return hostTag`${k}`; }\n";
         assert_eq!(calls(src), vec!["hostTag".to_string()]);
+    }
+
+    #[test]
+    fn standard_runtime_builtins_are_not_host_calls() {
+        let src = r#"
+export function go(buf: ArrayBuffer): number {
+  const v = new DataView(buf);
+  const shared = new SharedArrayBuffer(4);
+  Atomics.store(new Int32Array(shared), 0, 1);
+  clearImmediate(setImmediate(() => {}));
+  return AggregateError.length + v.byteLength + (typeof DOMException === "function" ? 1 : 0);
+}
+"#;
+        assert!(calls(src).is_empty(), "unexpected host calls: {:?}", calls(src));
+        let names = unresolved_names(&PathBuf::from("a.ts"), src).unwrap();
+        assert!(names.is_empty(), "unexpected unresolved globals: {names:?}");
     }
 }
