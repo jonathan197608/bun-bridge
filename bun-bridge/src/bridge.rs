@@ -299,8 +299,26 @@ impl Bridge {
 
         // 3. Endpoint: parent ids start at 1 (odd), child ids start at 2 (even)
         let writer_stop = Arc::new(Notify::new());
-        let writer = io_blocking::spawn_writer(peer.clone(), child_in, out_rx, writer_stop.clone());
-        let reader = io_blocking::spawn_reader(peer.clone(), child_out);
+        let writer =
+            match io_blocking::spawn_writer(peer.clone(), child_in, out_rx, writer_stop.clone()) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup_owned(&shm_path);
+                return Err(BridgeError::Spawn(e));
+            }
+        };
+        let reader = match io_blocking::spawn_reader(peer.clone(), child_out) {
+            Ok(t) => t,
+            Err(e) => {
+                writer_stop.notify_one();
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup_owned(&shm_path);
+                return Err(BridgeError::Spawn(e));
+            }
+        };
         peer.start(); // send HI: each side declares its method table
 
         Ok(Self {

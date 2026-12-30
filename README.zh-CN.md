@@ -322,4 +322,4 @@ cargo package --list -p bun-bridge-build  # 同上 + ts/ 运行时模板
 
 ## 状态
 
-v0.1：协议 v6.3（定长帧 + 共享内存 + 方法表协商 + 方法名唯一所有权）。端到端示例见 `examples/demo`，性能基线见 `examples/bench`。
+v0.5.2：构建期递归扫描 `.ts` + `.js` 导出（纯 JS 支持 JSDoc 类型），通过 `awaitify` 改写令宿主调用呈同步写法；协议 v6.3（定长帧 + 共享内存 + 方法表协商 + 单向只读全局变量 + 统一超时预算）；Linux 子端在目标机用 Bun 1.5 AOT 编译。端到端示例见 `examples/demo`，性能基线见 `examples/bench`。

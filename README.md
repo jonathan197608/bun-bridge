@@ -307,4 +307,4 @@ The concrete deny-list lives in the repository variable `GUARD_PATTERN` and is *
 
 ## Status
 
-v0.2: entry is one directory (recursive `.ts` + `.js` scan, JSDoc types for plain JS); protocol v6.3 (fixed-length frames + shared memory + method-table negotiation + single ownership of names). End-to-end example in `examples/demo`, performance baseline in `examples/bench`.
+v0.5.2: build-time recursive `.ts` + `.js` export scan (JSDoc types for plain JS) with `awaitify` rewriting so host calls look synchronous; protocol v6.3 (fixed-length frames + shared memory + method-table negotiation + one-way read-only globals + unified timeout budget); Linux child compiled with Bun 1.5 AOT on the target host. End-to-end example in `examples/demo`, performance baseline in `examples/bench`.

@@ -54,7 +54,7 @@ pub fn spawn_writer<W: Write + Send + 'static>(
     mut out: W,
     mut rx: mpsc::Receiver<Vec<u8>>,
     stop: Arc<Notify>,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let handle = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("rpc-writer".into())
@@ -91,7 +91,6 @@ pub fn spawn_writer<W: Write + Send + 'static>(
                 // Dropping `out` here closes the pipe we own (the child's stdin).
             });
         })
-        .expect("spawn writer")
 }
 
 #[cfg(test)]
@@ -112,10 +111,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn io_threads_report_spawn_errors_instead_of_panicking() {
+        let (peer, rx) = Peer::new("test", 4, None, 1);
+        let stop = Arc::new(Notify::new());
+        let w: std::io::Result<std::thread::JoinHandle<()>> =
+            spawn_writer(peer.clone(), std::io::sink(), rx, stop.clone());
+        let r: std::io::Result<std::thread::JoinHandle<()>> =
+            spawn_reader(peer.clone(), std::io::empty());
+        assert!(w.is_ok(), "writer spawn failed: {:?}", w.err());
+        assert!(r.is_ok(), "reader spawn failed: {:?}", r.err());
+        stop.notify_one();
+        w.unwrap().join().unwrap();
+        r.unwrap().join().unwrap();
+    }
+
+    #[tokio::test]
     async fn writer_failure_shuts_down_peer() {
         let (peer, rx) = Peer::new("test", 4, None, 1);
         let stop = Arc::new(Notify::new());
-        let t = spawn_writer(peer.clone(), BrokenPipe, rx, stop.clone());
+        let t = spawn_writer(peer.clone(), BrokenPipe, rx, stop.clone()).unwrap();
         peer.start(); // enqueues HI, which triggers the failing write
         let res = tokio::time::timeout(std::time::Duration::from_secs(1), peer.wait_ready()).await;
         assert!(matches!(res, Ok(Err(e)) if e.message.contains("channel closed")));
@@ -165,7 +179,7 @@ mod tests {
             peer: peer.clone(),
             read_after_close: flag.clone(),
         };
-        let t = spawn_reader(peer.clone(), reader);
+        let t = spawn_reader(peer.clone(), reader).unwrap();
         t.join().unwrap();
         assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
         assert!(peer.is_closed());
@@ -178,7 +192,7 @@ mod tests {
 pub fn spawn_reader<R: Read + Send + 'static>(
     peer: Arc<Peer>,
     mut input: R,
-) -> std::thread::JoinHandle<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rpc-reader".into())
         .spawn(move || loop {
@@ -202,5 +216,4 @@ pub fn spawn_reader<R: Read + Send + 'static>(
                 }
             }
         })
-        .expect("spawn reader")
 }
