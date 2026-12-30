@@ -275,6 +275,14 @@ mount -o remount,size=4G /dev/shm                     # production
 
 When slots run out the **sender waits** (no fallback to the pipe, no fragmentation) and fails with `shm slots exhausted` after the timeout.
 
+## Linux production deployment (P0 prerequisites)
+
+Linux is the supported production target (`PR_SET_PDEATHSIG` orphan protection is Linux-only, `bun-bridge/src/bridge.rs:271-289`). Complete all three items before rollout:
+
+1. **Size `/dev/shm` for the arena.** Default arena is `2 × RPC_SHM_SLOT × RPC_SHM_COUNT` = `2 × 128 MiB × 12` ≈ 3 GiB (`bun-bridge/src/bridge.rs:42-43`). Too little space fails startup with `/dev/shm too small`; slot exhaustion waits until the call timeout (no pipe fallback, no fragmentation). On every target host: `mount -o remount,size=4G /dev/shm`, or set `RPC_SHM_SLOT` / `RPC_SHM_COUNT` to `max payload × concurrency` with `RPC_SHM_COUNT >= 2 × concurrency + 2`, and verify free `/dev/shm` before starting.
+2. **Pin Bun 1.5+ and build AOT on the target architecture.** `target == host` selects `--aot --no-compile-function-source` (39.9 MB, type-checked); a cross build falls back to `--no-aot` (78 MB, JIT startup, `bun-bridge-build/src/bun.rs:126-149`). Fix `BUN_BRIDGE_BUN` / `BUN_BRIDGE_TARGET` in the build image and compile the child on the target Linux host (CI uses Bun 1.5.0).
+3. **Wire up stderr logging, alerting and child restart.** The crate has no built-in metrics/tracing; `RpcErr` carries only `message: String` (`bun-bridge/src/rpc.rs:108`). Child logs must use `console.error` (fd2), since `console.log` writes to the protocol pipe (fd1) and corrupts frames (`bun-bridge/src/io_blocking.rs:7-9`). Forward stderr to the host logging/alerting pipeline, supervise with `Bridge::is_alive()` (`bun-bridge/src/bridge.rs:379`) and rebuild `Bridge` on child exit — the library does not auto-restart. Track slot-wait count, timeout rate, child liveness and `/dev/shm` usage via production telemetry.
+
 ## Environment variables
 
 | variable | default | purpose |

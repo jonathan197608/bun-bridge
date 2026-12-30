@@ -290,6 +290,14 @@ mount -o remount,size=4G /dev/shm                     # 生产环境
 
 槽位不足时**发送方等待**（不回落管道、不分片），等不到超时即报 `shm slots exhausted`。
 
+## Linux 生产部署前置（P0）
+
+生产目标仅 Linux（`PR_SET_PDEATHSIG` 防孤儿子进程仅 Linux 生效，`bun-bridge/src/bridge.rs:271-289`）。上线前必须完成以下三项：
+
+1. **按 arena 规划 `/dev/shm` 容量**。默认 arena = `2 × RPC_SHM_SLOT × RPC_SHM_COUNT` = `2 × 128 MiB × 12` ≈ 3 GiB（`bun-bridge/src/bridge.rs:42-43`）；空间不足启动即报 `/dev/shm too small`，槽位耗尽会等待至调用超时（无管道回退、无分片）。每台目标机执行 `mount -o remount,size=4G /dev/shm`，或按「最大 payload × 并发数」设 `RPC_SHM_SLOT` / `RPC_SHM_COUNT`（硬规则 `RPC_SHM_COUNT >= 2 × 并发 + 2`），启动前核验 `/dev/shm` 可用空间。
+2. **锁定 Bun 1.5+，在目标架构本机编 AOT**。`target == host` 才启用 `--aot --no-compile-function-source`（39.9 MB、带类型检查）；跨架构自动降级 `--no-aot`（78 MB、启动走 JIT，`bun-bridge-build/src/bun.rs:126-149`）。在构建镜像固定 `BUN_BRIDGE_BUN` / `BUN_BRIDGE_TARGET`，并在目标 Linux 主机上产出子端二进制（CI 使用 Bun 1.5.0）。
+3. **接入 stderr 日志告警与子端重启**。库内无内建 metrics/tracing，`RpcErr` 仅含 `message: String`（`bun-bridge/src/rpc.rs:108`）；子端日志必须用 `console.error`（fd2），`console.log` 写协议管道 fd1 会破坏帧（`bun-bridge/src/io_blocking.rs:7-9`）。将 stderr 接入宿主日志与告警，通过 `Bridge::is_alive()`（`bun-bridge/src/bridge.rs:379`）监控并在子端退出后重建 `Bridge`（库不自动重启）。容量与稳定性决策由线上埋点驱动：观测等槽次数、超时率、子端存活率与 `/dev/shm` 使用率。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
